@@ -14,7 +14,7 @@ import sys
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -179,6 +179,7 @@ TRIP_UPDATE_SCHEMA = pa.schema(
         ("stop_sequence", pa.int32()),
         ("predicted_arrival_utc", UTC_TIMESTAMP),
         ("delay_s", pa.int32()),
+        ("time_source", pa.string()),  # "arrival", "departure" (fallback), or null
         ("schedule_relationship", pa.string()),
     ]
 )
@@ -227,10 +228,11 @@ class LastFeedTimes:
 class ParseContext:
     """Everything parse_feed needs besides the raw bytes."""
 
-    static: StaticIndex
+    static: StaticIndex | None
     target_route_ids: set[str]
     feed_times: LastFeedTimes
     parsed_dir: Path
+    static_checked_on: date | None = None  # local date of the last static GTFS check
 
 
 @dataclass
@@ -251,6 +253,19 @@ def _utc(posix_s: int) -> datetime | None:
 def _optional(message, name: str):
     """Return a proto2 optional field's value, or None when it is not set."""
     return getattr(message, name) if message.HasField(name) else None
+
+
+def stop_event(stop) -> tuple[str | None, object | None]:
+    """Return the arrival StopTimeEvent if it has a time or delay, else the departure, else None.
+
+    The result is (source, event), with source "arrival", "departure" or None.
+    """
+    for name in ("arrival", "departure"):
+        if stop.HasField(name):
+            event = getattr(stop, name)
+            if event.HasField("time") or event.HasField("delay"):
+                return name, event
+    return None, None
 
 
 def resolve_route(trip, static: StaticIndex, unknown: set[str]) -> str | None:
@@ -282,6 +297,7 @@ def trip_update_rows(
             key=lambda s: (not s.HasField("stop_sequence"), s.stop_sequence),
         )
         for stop in stops:
+            source, event = stop_event(stop)
             rows.append(
                 {
                     "poll_time_utc": poll_time_utc,
@@ -291,8 +307,9 @@ def trip_update_rows(
                     "start_date": update.trip.start_date or None,
                     "stop_id": stop.stop_id or None,
                     "stop_sequence": _optional(stop, "stop_sequence"),
-                    "predicted_arrival_utc": _utc(stop.arrival.time),
-                    "delay_s": _optional(stop.arrival, "delay"),
+                    "predicted_arrival_utc": _utc(event.time) if event else None,
+                    "delay_s": _optional(event, "delay") if event else None,
+                    "time_source": source,
                     "schedule_relationship": (
                         "CANCELED"
                         if canceled
@@ -340,21 +357,31 @@ def vehicle_position_rows(
 ROW_BUILDERS = {"trip_updates": trip_update_rows, "vehicle_positions": vehicle_position_rows}
 
 
-def append_rows(rows: list[dict], path: Path, schema: pa.Schema) -> None:
-    """Append rows to a parquet file by rewriting it atomically (parquet cannot append in place)."""
-    table = pa.Table.from_pylist(rows, schema=schema)
-    if path.exists():
-        table = pa.concat_tables([pq.read_table(path, schema=schema), table])
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + ".tmp")
-    pq.write_table(table, tmp)
+def write_part(rows: list[dict], folder: Path, poll_time_utc: datetime, schema: pa.Schema) -> Path:
+    """Write rows to folder/part_HHMMSS.parquet atomically; never overwrites an existing part.
+
+    The temp file starts with "." so folder readers (pyarrow datasets) skip it.
+    """
+    folder.mkdir(parents=True, exist_ok=True)
+    stem = f"part_{poll_time_utc:%H%M%S}"
+    path, n = folder / f"{stem}.parquet", 1
+    while path.exists():
+        path, n = folder / f"{stem}_{n}.parquet", n + 1
+    tmp = folder / f".{path.name}.tmp"
+    pq.write_table(pa.Table.from_pylist(rows, schema=schema), tmp)
     tmp.replace(path)
+    return path
+
+
+def read_parsed(parsed_dir: Path, day: date | str, feed: str) -> pa.Table:
+    """Load every part file for one UTC date and feed as a single table."""
+    return pq.read_table(Path(parsed_dir) / str(day) / feed, schema=FEED_SCHEMAS[feed])
 
 
 def parse_feed(
     raw: bytes, feed: str, ctx: ParseContext, poll_time_utc: datetime | None = None
 ) -> ParseResult:
-    """Parse a raw GTFS-RT feed; append target-route rows to parsed_dir/<UTC date>/<feed>.parquet.
+    """Parse a raw GTFS-RT feed; write target-route rows to parsed_dir/<UTC date>/<feed>/part_*.
 
     A feed whose header timestamp is not newer than the last one saved for it is skipped. The
     saved timestamp only moves forward after the rows are written.
@@ -379,39 +406,74 @@ def parse_feed(
             examples,
         )
     if result.rows:
-        result.path = Path(ctx.parsed_dir) / f"{poll_time_utc:%Y-%m-%d}" / f"{feed}.parquet"
-        append_rows(result.rows, result.path, FEED_SCHEMAS[feed])
+        folder = Path(ctx.parsed_dir) / f"{poll_time_utc:%Y-%m-%d}" / feed
+        result.path = write_part(result.rows, folder, poll_time_utc, FEED_SCHEMAS[feed])
     if feed_ts:
         ctx.feed_times.set(feed, feed_ts)
     return result
 
 
-def build_parse_context(cfg: dict, root: Path, now_utc: datetime | None = None) -> ParseContext:
-    """Load today's static GTFS (downloading it if needed) and resolve the target route_ids.
-
-    If the download fails, the newest earlier version is used instead.
-    """
-    paths = cfg["paths"]
-    static_dir = root / paths["static_dir"]
-    now_utc = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
-    try:
-        zip_path = download_static(static_dir, cfg["static"]["url"], now_utc)
-    except (requests.RequestException, ValueError, OSError) as exc:
-        zip_path = latest_version(static_dir, now_utc.date())
-        if zip_path is None:
-            raise
-        log.warning("static GTFS download failed (%s); using %s", type(exc).__name__, zip_path)
-    static = load_static_index(zip_path)
+def resolve_targets(cfg: dict, static: StaticIndex) -> set[str]:
+    """Return the route_ids of the configured public route numbers; warn about any not found."""
     short_names = [name for names in cfg["target_routes"].values() for name in names]
     route_ids, missing = static.route_ids_for(short_names)
     if missing:
         log.warning("target routes not in static GTFS %s: %s", static.version, missing)
-    return ParseContext(
-        static=static,
-        target_route_ids=route_ids,
+    return route_ids
+
+
+def refresh_static(ctx: ParseContext, cfg: dict, root: Path, now_local: datetime) -> None:
+    """Once per local calendar day, download the static GTFS and switch to it if it is new.
+
+    If the download fails, the current version is kept with a warning. At startup, when there is
+    no current version, the newest saved one is used; with none saved, the error propagates.
+    """
+    today = now_local.date()
+    if ctx.static_checked_on == today:
+        return
+    ctx.static_checked_on = today
+    static_dir = root / cfg["paths"]["static_dir"]
+    now_utc = now_local.astimezone(timezone.utc)
+    try:
+        path, is_new = download_static(static_dir, cfg["static"]["url"], now_utc)
+    except (requests.RequestException, ValueError, OSError) as exc:
+        if ctx.static is not None:
+            log.warning(
+                "static GTFS download failed (%s); keeping version %s",
+                type(exc).__name__,
+                ctx.static.version,
+            )
+            return
+        path, is_new = latest_version(static_dir, now_utc.date()), False
+        if path is None:
+            raise
+        log.warning(
+            "static GTFS download failed (%s); using saved version %s",
+            type(exc).__name__,
+            path.parent.name,
+        )
+    if ctx.static is None or is_new or path.parent.name != ctx.static.version:
+        ctx.static = load_static_index(path)
+        ctx.target_route_ids = resolve_targets(cfg, ctx.static)
+        log.info(
+            "static GTFS version %s, %d target route_ids",
+            ctx.static.version,
+            len(ctx.target_route_ids),
+        )
+
+
+def build_parse_context(cfg: dict, root: Path, now_local: datetime | None = None) -> ParseContext:
+    """Return a ParseContext with today's static GTFS loaded (see refresh_static)."""
+    paths = cfg["paths"]
+    now_local = now_local or datetime.now(ZoneInfo(cfg["polling"]["timezone"]))
+    ctx = ParseContext(
+        static=None,
+        target_route_ids=set(),
         feed_times=LastFeedTimes(root / paths["feed_state_file"]),
         parsed_dir=root / paths["parsed_dir"],
     )
+    refresh_static(ctx, cfg, root, now_local)
+    return ctx
 
 
 def poll_tick(
@@ -494,6 +556,11 @@ def run_loop(
             continue
 
         started = time.monotonic()
+        if parse_ctx is not None:
+            try:
+                refresh_static(parse_ctx, cfg, root, now_local)
+            except Exception as exc:
+                log.error("static GTFS refresh failed: %s", exc)
         try:
             poll_tick(cfg, raw_dir, api_key, counter, dry_run, parse_ctx)
         except BudgetExhausted as exc:

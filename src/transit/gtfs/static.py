@@ -6,6 +6,7 @@ zip and never extracted.
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import zipfile
 from dataclasses import dataclass
@@ -39,30 +40,56 @@ def latest_version(static_dir: Path, on_or_before: date) -> Path | None:
     return version_path(static_dir, max(candidates)) if candidates else None
 
 
+def sha256_file(path: Path) -> str:
+    """Return the hex SHA-256 of a file, read in 1 MiB chunks."""
+    digest = hashlib.sha256()
+    with Path(path).open("rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
 def download_static(
     static_dir: Path, url: str = STATIC_URL, now_utc: datetime | None = None, timeout_s: float = 60
-) -> Path:
-    """Download the static GTFS zip into static_dir/<UTC date>/, unless that version exists.
+) -> tuple[Path, bool]:
+    """Download the static GTFS zip and save it as a new version only if its contents changed.
 
-    The file is written to a .tmp name first, so a failed download never leaves a partial zip.
+    The SHA-256 is compared with the newest saved version on or before today (UTC). Returns the
+    path of the version to use and whether it is new. A new version goes to
+    static_dir/<UTC date>/; if that folder already holds a different zip, the old one is kept as
+    google_transit.replaced_HHMMSS.zip. The download goes to a temp file first, so a failure never
+    leaves a partial zip.
     """
     now_utc = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
-    path = version_path(static_dir, now_utc.date())
-    if path.is_file():
-        return path
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + ".tmp")
-    with requests.get(url, stream=True, timeout=timeout_s) as response:
-        response.raise_for_status()
-        with tmp.open("wb") as out:
-            for chunk in response.iter_content(chunk_size=1 << 20):
-                out.write(chunk)
-    if not zipfile.is_zipfile(tmp):
-        tmp.unlink()
-        raise ValueError(f"download from {url} is not a zip file")
-    tmp.replace(path)
-    log.info("downloaded static GTFS to %s", path)
-    return path
+    static_dir = Path(static_dir)
+    static_dir.mkdir(parents=True, exist_ok=True)
+    tmp = static_dir / ".download.zip.tmp"
+    try:
+        with requests.get(url, stream=True, timeout=timeout_s) as response:
+            response.raise_for_status()
+            with tmp.open("wb") as out:
+                for chunk in response.iter_content(chunk_size=1 << 20):
+                    out.write(chunk)
+        if not zipfile.is_zipfile(tmp):
+            raise ValueError(f"download from {url} is not a zip file")
+        latest = latest_version(static_dir, now_utc.date())
+        if latest is not None and sha256_file(latest) == sha256_file(tmp):
+            return latest, False
+        path = version_path(static_dir, now_utc.date())
+        path.parent.mkdir(exist_ok=True)
+        if path.exists():
+            kept = path.with_name(f"google_transit.replaced_{now_utc:%H%M%S}.zip")
+            path.replace(kept)
+            log.warning(
+                "static GTFS changed twice on %s; kept the old zip as %s",
+                path.parent.name,
+                kept.name,
+            )
+        tmp.replace(path)
+        log.info("saved new static GTFS version %s", path.parent.name)
+        return path, True
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 @dataclass(frozen=True)

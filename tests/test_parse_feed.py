@@ -1,8 +1,10 @@
-"""Tests for parse_feed, using hand-built FeedMessage objects. No network; files go to tmp_path."""
+"""Tests for parse_feed and the static GTFS refresh. Hand-built FeedMessages, no network."""
 
+import io
 import logging
 import zipfile
 from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 
 import pyarrow.parquet as pq
 import pytest
@@ -12,6 +14,8 @@ from google.transit import gtfs_realtime_pb2 as rt
 from transit.gtfs.static import StaticIndex
 from transit.logger import poll
 
+CFG = poll.load_config(poll.find_repo_root())
+VANCOUVER = ZoneInfo("America/Vancouver")
 POLL_TIME = datetime(2026, 11, 5, 20, 0, tzinfo=timezone.utc)
 FEED_TS = int(POLL_TIME.timestamp()) - 30
 TARGET = "6641"  # internal route_id for public route 145 in this fake schedule
@@ -59,6 +63,7 @@ def add_trip(message, trip_id, route_id="", stops=(), canceled=False):
         stop.stop_id = stop_id
         stop.arrival.time = arrival
         stop.arrival.delay = delay
+    return update
 
 
 def add_vehicle(message, vehicle_id, trip_id, route_id=""):
@@ -117,8 +122,29 @@ def test_trip_update_row_values(ctx):
         "stop_sequence": 1,
         "predicted_arrival_utc": datetime.fromtimestamp(FEED_TS + 60, timezone.utc),
         "delay_s": 45,
+        "time_source": "arrival",
         "schedule_relationship": "SCHEDULED",
     }
+
+
+def test_departure_is_the_fallback_when_arrival_is_missing(ctx):
+    """With no arrival event the departure is used; with neither, the time fields are null."""
+    message = make_feed()
+    update = add_trip(message, "T1")
+    first = update.stop_time_update.add()
+    first.stop_sequence, first.stop_id = 1, "S1"
+    first.departure.time, first.departure.delay = FEED_TS + 90, 12
+    bare = update.stop_time_update.add()
+    bare.stop_sequence, bare.stop_id = 2, "S2"
+    rows = parse(message, "trip_updates", ctx).rows
+    assert rows[0]["time_source"] == "departure"
+    assert rows[0]["predicted_arrival_utc"] == datetime.fromtimestamp(FEED_TS + 90, timezone.utc)
+    assert rows[0]["delay_s"] == 12
+    assert (rows[1]["time_source"], rows[1]["predicted_arrival_utc"], rows[1]["delay_s"]) == (
+        None,
+        None,
+        None,
+    )
 
 
 def test_canceled_trip_rows_are_marked(ctx):
@@ -145,14 +171,35 @@ def test_vehicle_position_rows(ctx):
     assert result.unknown_trips == {"T7"}
 
 
-def test_parsed_file_uses_utc_date_and_schema(ctx):
-    """Rows go to parsed/<UTC date>/<feed>.parquet with the fixed schema."""
+def test_each_poll_writes_its_own_part_file(ctx):
+    """Rows go to parsed/<UTC date>/<feed>/part_HHMMSS.parquet with the fixed schema."""
     message = make_feed()
     add_trip(message, "T1", stops=[(1, "S1", 100, 0)])
-    local = datetime(2026, 11, 5, 20, 30, tzinfo=timezone(timedelta(hours=-8)))  # Nov 6 UTC
+    local = datetime(2026, 11, 5, 20, 30, 15, tzinfo=timezone(timedelta(hours=-8)))  # Nov 6 UTC
     result = parse(message, "trip_updates", ctx, local)
-    assert result.path == ctx.parsed_dir / "2026-11-06" / "trip_updates.parquet"
+    assert result.path == ctx.parsed_dir / "2026-11-06" / "trip_updates" / "part_043015.parquet"
     assert pq.read_schema(result.path).remove_metadata() == poll.TRIP_UPDATE_SCHEMA
+    assert not list(result.path.parent.glob(".*"))  # no temp file left behind
+
+
+def test_same_second_part_is_not_overwritten(ctx):
+    """Two writes in the same UTC second get distinct names, and the folder reads as one table."""
+    first = poll.write_part([{"trip_id": "A"}], ctx.parsed_dir, POLL_TIME, poll.TRIP_UPDATE_SCHEMA)
+    second = poll.write_part([{"trip_id": "B"}], ctx.parsed_dir, POLL_TIME, poll.TRIP_UPDATE_SCHEMA)
+    assert (first.name, second.name) == ("part_200000.parquet", "part_200000_1.parquet")
+
+
+def test_read_parsed_loads_the_whole_folder(ctx):
+    """read_parsed combines every part file for a date and feed, ignoring temp files."""
+    for minute in (0, 3):
+        message = make_feed(FEED_TS + minute * 60)
+        add_trip(message, "T1", stops=[(1, "S1", 100, 0), (2, "S2", 200, 0)])
+        parse(message, "trip_updates", ctx, POLL_TIME + timedelta(minutes=minute))
+    folder = ctx.parsed_dir / "2026-11-05" / "trip_updates"
+    (folder / ".part_999999.parquet.tmp").write_bytes(b"half-written")
+    table = poll.read_parsed(ctx.parsed_dir, "2026-11-05", "trip_updates")
+    assert table.num_rows == 4
+    assert table.schema.remove_metadata() == poll.TRIP_UPDATE_SCHEMA
 
 
 def test_duplicate_header_is_skipped_and_state_persists(ctx):
@@ -167,8 +214,8 @@ def test_duplicate_header_is_skipped_and_state_persists(ctx):
     message.header.timestamp = 999
     assert parse(message, "trip_updates", ctx).duplicate
     message.header.timestamp = 1001
-    assert not parse(message, "trip_updates", ctx).duplicate
-    assert pq.read_table(first.path).num_rows == 2
+    assert not parse(message, "trip_updates", ctx, POLL_TIME + timedelta(minutes=3)).duplicate
+    assert poll.read_parsed(ctx.parsed_dir, "2026-11-05", "trip_updates").num_rows == 2
 
 
 def test_feeds_track_timestamps_separately(ctx):
@@ -180,46 +227,141 @@ def test_feeds_track_timestamps_separately(ctx):
     assert not parse(vehicles, "vehicle_positions", ctx).duplicate
 
 
-def write_gtfs_zip(path):
-    """Write a minimal GTFS zip with one target route and one trip."""
+def gtfs_zip(route_id_for_145):
+    """Return the bytes of a minimal GTFS zip where route 145 has the given route_id."""
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as archive:
+        archive.writestr("routes.txt", f"route_id,route_short_name\n{route_id_for_145},145\n")
+        archive.writestr("trips.txt", f"route_id,trip_id\n{route_id_for_145},T1\n")
+    return buffer.getvalue()
+
+
+def save_version(root, day, body):
+    """Save a static GTFS zip as data/static/<day>/google_transit.zip under root."""
+    path = root / "data" / "static" / day / "google_transit.zip"
     path.parent.mkdir(parents=True, exist_ok=True)
-    with zipfile.ZipFile(path, "w") as archive:
-        archive.writestr("routes.txt", "route_id,route_short_name\n6641,145\n")
-        archive.writestr("trips.txt", "route_id,trip_id\n6641,T1\n")
+    path.write_bytes(body)
 
 
-def test_build_parse_context_falls_back_to_older_static(tmp_path, monkeypatch, caplog):
-    """If today's download fails, the newest earlier version is used and missing routes warn."""
-    write_gtfs_zip(tmp_path / "data" / "static" / "2026-11-01" / "google_transit.zip")
+class FakeStream:
+    """Stand-in for a streamed requests.Response that serves a zip."""
 
-    def offline(*args, **kwargs):
-        raise requests.ConnectionError("offline")
+    def __init__(self, body):
+        """Store the body to stream."""
+        self.body = body
 
+    def __enter__(self):
+        """Support `with requests.get(...)`."""
+        return self
+
+    def __exit__(self, *exc):
+        """Nothing to close."""
+        return False
+
+    def raise_for_status(self):
+        """Always a 200."""
+
+    def iter_content(self, chunk_size):
+        """Yield the whole body."""
+        yield self.body
+
+
+def offline(*args, **kwargs):
+    """A requests.get that always fails."""
+    raise requests.ConnectionError("offline")
+
+
+def test_build_parse_context_falls_back_to_saved_static(tmp_path, monkeypatch, caplog):
+    """If the first download fails, the newest saved version is used and missing routes warn."""
+    save_version(tmp_path, "2026-11-01", gtfs_zip("6641"))
     monkeypatch.setattr("transit.gtfs.static.requests.get", offline)
-    cfg = poll.load_config(poll.find_repo_root())
     with caplog.at_level(logging.WARNING, logger="transit.logger.poll"):
-        built = poll.build_parse_context(cfg, tmp_path, POLL_TIME)
+        built = poll.build_parse_context(CFG, tmp_path, datetime(2026, 11, 5, 12, tzinfo=VANCOUVER))
     assert built.static.version == "2026-11-01"
     assert built.target_route_ids == {"6641"}
     assert "target routes not in static GTFS" in caplog.text
 
 
-def test_run_loop_parses_each_feed(tmp_path, ctx, monkeypatch):
-    """A real-mode tick with fake responses saves raw bytes and writes both parsed files."""
+def test_refresh_switches_to_a_changed_static_once_per_day(tmp_path, monkeypatch):
+    """A changed zip becomes a new dated version and the mapping is rebuilt in place."""
+    save_version(tmp_path, "2026-11-04", gtfs_zip("6641"))
+    downloads = []
+
+    def fake_get(*args, **kwargs):
+        downloads.append(1)
+        return FakeStream(gtfs_zip("7777"))
+
+    monkeypatch.setattr("transit.gtfs.static.requests.get", offline)
+    ctx = poll.build_parse_context(CFG, tmp_path, datetime(2026, 11, 4, 12, tzinfo=VANCOUVER))
+    assert ctx.target_route_ids == {"6641"}
+
+    monkeypatch.setattr("transit.gtfs.static.requests.get", fake_get)
+    day2 = datetime(2026, 11, 5, 9, tzinfo=VANCOUVER)
+    poll.refresh_static(ctx, CFG, tmp_path, day2)
+    assert ctx.static.version == "2026-11-05"
+    assert ctx.target_route_ids == {"7777"}
+    assert ctx.static.route_by_trip == {"T1": "7777"}
+    poll.refresh_static(ctx, CFG, tmp_path, day2 + timedelta(hours=12))  # same local day
+    assert len(downloads) == 1
+
+
+def test_refresh_keeps_version_when_unchanged_or_offline(tmp_path, monkeypatch, caplog):
+    """The same SHA-256 saves nothing new; a failed download keeps the current version."""
+    body = gtfs_zip("6641")
+    save_version(tmp_path, "2026-11-04", body)
+    monkeypatch.setattr("transit.gtfs.static.requests.get", lambda *a, **k: FakeStream(body))
+    ctx = poll.build_parse_context(CFG, tmp_path, datetime(2026, 11, 5, 12, tzinfo=VANCOUVER))
+    assert ctx.static.version == "2026-11-04"
+    assert not (tmp_path / "data" / "static" / "2026-11-05").exists()
+
+    monkeypatch.setattr("transit.gtfs.static.requests.get", offline)
+    with caplog.at_level(logging.WARNING, logger="transit.logger.poll"):
+        poll.refresh_static(ctx, CFG, tmp_path, datetime(2026, 11, 6, 12, tzinfo=VANCOUVER))
+    assert ctx.static.version == "2026-11-04"
+    assert "keeping version 2026-11-04" in caplog.text
+
+
+def test_run_loop_parses_feeds_and_refreshes_static_daily(tmp_path, monkeypatch):
+    """Across three ticks on two local days, static GTFS is checked twice and both feeds parse."""
+    now = {"value": datetime(2026, 11, 5, 12, tzinfo=VANCOUVER)}
+    steps = iter([timedelta(minutes=30), timedelta(days=1)])
+    monkeypatch.setattr(poll.time, "sleep", lambda s: now.update(value=now["value"] + next(steps)))
+
     trips, vehicles = make_feed(), make_feed()
     add_trip(trips, "T1", stops=[(1, "S1", 100, 0)])
     add_vehicle(vehicles, "V1", "T1")
-    bodies = {"gtfsrealtime": trips, "gtfsposition": vehicles}
+    feeds = {"gtfsrealtime": trips, "gtfsposition": vehicles}
+    static_versions = iter([gtfs_zip(TARGET), gtfs_zip("7777")])
+    static_calls = []
 
     class Response:
+        """A 200 response carrying one serialized feed."""
+
         status_code = 200
 
         def __init__(self, url):
-            self.content = bodies[url.rsplit("/", 1)[-1]].SerializeToString()
+            """Pick the feed by the last part of the URL."""
+            self.content = feeds[url.rsplit("/", 1)[-1]].SerializeToString()
 
-    monkeypatch.setattr(poll.requests, "get", lambda url, **kwargs: Response(url))
-    cfg = poll.load_config(poll.find_repo_root())
-    noon = lambda: datetime(2026, 11, 5, 12)  # noqa: E731 - in service hours
-    assert poll.run_loop(cfg, tmp_path, "key", max_ticks=1, clock=noon, parse_ctx=ctx) == 0
-    parsed = sorted(p.name for p in ctx.parsed_dir.rglob("*.parquet"))
-    assert parsed == ["trip_updates.parquet", "vehicle_positions.parquet"]
+    def fake_get(url, **kwargs):
+        """Serve static GTFS or a realtime feed depending on the URL."""
+        if url.endswith(".zip"):
+            static_calls.append(now["value"])
+            return FakeStream(next(static_versions))
+        return Response(url)
+
+    monkeypatch.setattr(requests, "get", fake_get)
+    ctx = poll.ParseContext(
+        static=None,
+        target_route_ids=set(),
+        feed_times=poll.LastFeedTimes(tmp_path / "logs" / "last_feed_time.json"),
+        parsed_dir=tmp_path / "parsed",
+    )
+    clock = lambda: now["value"]  # noqa: E731
+    assert poll.run_loop(CFG, tmp_path, "key", max_ticks=3, clock=clock, parse_ctx=ctx) == 0
+    assert [t.date().isoformat() for t in static_calls] == ["2026-11-05", "2026-11-06"]
+    assert ctx.target_route_ids == {"7777"}
+    # poll_tick stamps rows with the real UTC time, so find the date folder rather than assume it.
+    (day_dir,) = ctx.parsed_dir.iterdir()
+    for feed in ("trip_updates", "vehicle_positions"):
+        assert poll.read_parsed(ctx.parsed_dir, day_dir.name, feed).num_rows == 1  # then duplicates
