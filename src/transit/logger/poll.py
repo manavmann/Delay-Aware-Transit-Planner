@@ -1,0 +1,566 @@
+"""Poll the TransLink GTFS-Realtime feeds and save the raw bytes (Milestone 1 skeleton).
+
+Run with `python -m transit.logger.poll --dry-run --max-ticks 3 --interval 2`.
+"""
+
+from __future__ import annotations
+
+import argparse
+import gzip
+import json
+import logging
+import os
+import sys
+import time
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+import pyarrow as pa
+import pyarrow.parquet as pq
+import requests
+import yaml
+from dotenv import load_dotenv
+from google.transit import gtfs_realtime_pb2
+
+from transit.gtfs.static import StaticIndex, download_static, latest_version, load_static_index
+from transit.schemas import UTC_TIMESTAMP
+
+# A fixed name, because this module's __name__ is "__main__" under `python -m`.
+log = logging.getLogger("transit.logger.poll")
+
+# Hard rule from CLAUDE.md: never poll faster than this against the real API.
+MIN_REAL_INTERVAL_S = 150
+
+
+class BudgetExhausted(Exception):
+    """The daily request count has reached the safety cap."""
+
+
+class FeedError(Exception):
+    """All attempts to fetch a feed failed. The message never contains the API key."""
+
+
+def find_repo_root(start: Path | None = None) -> Path:
+    """Return the nearest parent directory that contains configs/routes.yaml."""
+    start = (start or Path(__file__)).resolve()
+    for parent in start.parents:
+        if (parent / "configs" / "routes.yaml").is_file():
+            return parent
+    raise FileNotFoundError(f"configs/routes.yaml not found above {start}")
+
+
+def load_config(root: Path) -> dict:
+    """Load configs/routes.yaml from the repo root."""
+    return yaml.safe_load((root / "configs" / "routes.yaml").read_text(encoding="utf-8"))
+
+
+def in_service(now_local: datetime, start_hour: int = 5, end_hour: int = 1) -> bool:
+    """Return False during the local blackout [end_hour:00, start_hour:00), otherwise True."""
+    return not end_hour <= now_local.hour < start_hour
+
+
+def seconds_until_service(now_local: datetime, start_hour: int = 5) -> float:
+    """Return the real seconds until the next start_hour:00 local, correct across DST changes."""
+    target = now_local.replace(hour=start_hour, minute=0, second=0, microsecond=0, fold=0)
+    if target <= now_local:
+        target += timedelta(days=1)
+    if now_local.tzinfo is None:
+        return (target - now_local).total_seconds()
+    # Subtracting datetimes that share a tzinfo ignores DST, so compare them in UTC.
+    return (target.astimezone(timezone.utc) - now_local.astimezone(timezone.utc)).total_seconds()
+
+
+def check_interval(interval_s: float, dry_run: bool) -> None:
+    """Raise ValueError if the interval is not positive, or too fast for a real run."""
+    if interval_s <= 0:
+        raise ValueError(f"interval must be positive, got {interval_s}")
+    if not dry_run and interval_s < MIN_REAL_INTERVAL_S:
+        raise ValueError(
+            f"interval {interval_s} s is below {MIN_REAL_INTERVAL_S} s; only --dry-run may do that"
+        )
+
+
+class Counter:
+    """Per-local-date request count, persisted as JSON so it survives restarts."""
+
+    def __init__(self, path: Path, clock: Callable[[], datetime]) -> None:
+        """Load the saved count from path; clock must return the current local time."""
+        self.path = Path(path)
+        self.clock = clock
+        self._date = self._today()
+        self._count = 0
+        if self.path.exists():
+            saved = json.loads(self.path.read_text(encoding="utf-8"))
+            self._date, self._count = saved["date"], int(saved["count"])
+
+    def _today(self) -> str:
+        """Return the current local date as an ISO string."""
+        return self.clock().date().isoformat()
+
+    def _roll_date(self) -> None:
+        """Reset the count if the local date has changed."""
+        today = self._today()
+        if today != self._date:
+            self._date, self._count = today, 0
+
+    @property
+    def count(self) -> int:
+        """Return the number of requests made so far on the current local date."""
+        self._roll_date()
+        return self._count
+
+    def increment(self) -> int:
+        """Add one request, save it atomically, and return the new count."""
+        self._roll_date()
+        self._count += 1
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.path.with_name(self.path.name + ".tmp")
+        tmp.write_text(json.dumps({"date": self._date, "count": self._count}), encoding="utf-8")
+        tmp.replace(self.path)
+        return self._count
+
+
+def request_feed(
+    feed: str,
+    url: str,
+    api_key: str | None,
+    counter: Counter,
+    *,
+    safety_cap: int,
+    timeout_s: float = 20,
+    retries: int = 2,
+    dry_run: bool = False,
+) -> bytes:
+    """Fetch a feed in up to 1+retries attempts, counting every attempt against the budget.
+
+    Raises BudgetExhausted when the count is at safety_cap, and FeedError if every attempt fails.
+    In dry-run mode there is no network call and fake bytes are returned.
+    """
+    error = "no attempts made"
+    for _ in range(1 + retries):
+        if counter.count >= safety_cap:
+            raise BudgetExhausted(f"{counter.count} requests today, safety cap is {safety_cap}")
+        counter.increment()
+        if dry_run:
+            return f"DRY_RUN_FAKE_FEED {feed}".encode()
+        try:
+            response = requests.get(url, params={"apikey": api_key}, timeout=timeout_s)
+        except requests.RequestException as exc:
+            # str(exc) can include the full URL, and so the API key. Keep only the type name.
+            error = type(exc).__name__
+            continue
+        if response.status_code == 200:
+            return response.content
+        error = f"HTTP {response.status_code}"
+    raise FeedError(f"{error} after {1 + retries} attempts")
+
+
+def save_raw(raw: bytes, feed: str, raw_dir: Path, now_utc: datetime | None = None) -> Path:
+    """Gzip raw bytes to raw_dir/YYYY-MM-DD/<feed>_HHMMSS.pb.gz, using UTC for both names."""
+    now_utc = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    path = Path(raw_dir) / now_utc.strftime("%Y-%m-%d") / f"{feed}_{now_utc:%H%M%S}.pb.gz"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(gzip.compress(raw))
+    return path
+
+
+# Logger-internal tables (not team handoff contracts, so they live here, not in schemas.py).
+TRIP_UPDATE_SCHEMA = pa.schema(
+    [
+        ("poll_time_utc", UTC_TIMESTAMP),
+        ("feed_time_utc", UTC_TIMESTAMP),
+        ("trip_id", pa.string()),
+        ("route_id", pa.string()),
+        ("start_date", pa.string()),
+        ("stop_id", pa.string()),
+        ("stop_sequence", pa.int32()),
+        ("predicted_arrival_utc", UTC_TIMESTAMP),
+        ("delay_s", pa.int32()),
+        ("schedule_relationship", pa.string()),
+    ]
+)
+
+VEHICLE_POSITION_SCHEMA = pa.schema(
+    [
+        ("poll_time_utc", UTC_TIMESTAMP),
+        ("vehicle_id", pa.string()),
+        ("trip_id", pa.string()),
+        ("route_id", pa.string()),
+        ("latitude", pa.float64()),
+        ("longitude", pa.float64()),
+        ("current_stop_sequence", pa.int32()),
+        ("current_status", pa.string()),
+        ("timestamp_utc", UTC_TIMESTAMP),
+    ]
+)
+
+FEED_SCHEMAS = {"trip_updates": TRIP_UPDATE_SCHEMA, "vehicle_positions": VEHICLE_POSITION_SCHEMA}
+
+
+class LastFeedTimes:
+    """Last saved header timestamp per feed, persisted as JSON so it survives restarts."""
+
+    def __init__(self, path: Path) -> None:
+        """Load the saved timestamps from path, if it exists."""
+        self.path = Path(path)
+        self._times: dict[str, int] = {}
+        if self.path.exists():
+            self._times = json.loads(self.path.read_text(encoding="utf-8"))
+
+    def get(self, feed: str) -> int | None:
+        """Return the last saved POSIX header timestamp for feed, or None."""
+        return self._times.get(feed)
+
+    def set(self, feed: str, timestamp: int) -> None:
+        """Record a header timestamp for feed and save the file atomically."""
+        self._times[feed] = int(timestamp)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.path.with_name(self.path.name + ".tmp")
+        tmp.write_text(json.dumps(self._times), encoding="utf-8")
+        tmp.replace(self.path)
+
+
+@dataclass
+class ParseContext:
+    """Everything parse_feed needs besides the raw bytes."""
+
+    static: StaticIndex
+    target_route_ids: set[str]
+    feed_times: LastFeedTimes
+    parsed_dir: Path
+
+
+@dataclass
+class ParseResult:
+    """What one parse_feed call did."""
+
+    rows: list[dict] = field(default_factory=list)
+    unknown_trips: set[str] = field(default_factory=set)
+    duplicate: bool = False
+    path: Path | None = None
+
+
+def _utc(posix_s: int) -> datetime | None:
+    """Convert a POSIX timestamp to an aware UTC datetime; 0 (unset) becomes None."""
+    return datetime.fromtimestamp(posix_s, timezone.utc) if posix_s else None
+
+
+def _optional(message, name: str):
+    """Return a proto2 optional field's value, or None when it is not set."""
+    return getattr(message, name) if message.HasField(name) else None
+
+
+def resolve_route(trip, static: StaticIndex, unknown: set[str]) -> str | None:
+    """Return the trip's route_id, falling back to trips.txt; add unmatched trip_ids to unknown."""
+    if trip.trip_id and trip.trip_id not in static.route_by_trip:
+        unknown.add(trip.trip_id)
+    return trip.route_id or static.route_by_trip.get(trip.trip_id)
+
+
+def trip_update_rows(
+    message, poll_time_utc: datetime, ctx: ParseContext, unknown: set[str]
+) -> list[dict]:
+    """Return one row per stop_time_update on target routes, sorted by stop_sequence per trip."""
+    stu_type = gtfs_realtime_pb2.TripUpdate.StopTimeUpdate
+    trip_type = gtfs_realtime_pb2.TripDescriptor
+    feed_time = _utc(message.header.timestamp)
+    rows = []
+    for entity in message.entity:
+        if not entity.HasField("trip_update"):
+            continue
+        update = entity.trip_update
+        route_id = resolve_route(update.trip, ctx.static, unknown)
+        if route_id not in ctx.target_route_ids:
+            continue
+        canceled = update.trip.schedule_relationship == trip_type.CANCELED
+        # TransLink does not always send stops in order; stops without a sequence go last.
+        stops = sorted(
+            update.stop_time_update,
+            key=lambda s: (not s.HasField("stop_sequence"), s.stop_sequence),
+        )
+        for stop in stops:
+            rows.append(
+                {
+                    "poll_time_utc": poll_time_utc,
+                    "feed_time_utc": feed_time,
+                    "trip_id": update.trip.trip_id or None,
+                    "route_id": route_id,
+                    "start_date": update.trip.start_date or None,
+                    "stop_id": stop.stop_id or None,
+                    "stop_sequence": _optional(stop, "stop_sequence"),
+                    "predicted_arrival_utc": _utc(stop.arrival.time),
+                    "delay_s": _optional(stop.arrival, "delay"),
+                    "schedule_relationship": (
+                        "CANCELED"
+                        if canceled
+                        else stu_type.ScheduleRelationship.Name(stop.schedule_relationship)
+                    ),
+                }
+            )
+    return rows
+
+
+def vehicle_position_rows(
+    message, poll_time_utc: datetime, ctx: ParseContext, unknown: set[str]
+) -> list[dict]:
+    """Return one row per vehicle on a target route."""
+    status_type = gtfs_realtime_pb2.VehiclePosition.VehicleStopStatus
+    rows = []
+    for entity in message.entity:
+        if not entity.HasField("vehicle"):
+            continue
+        vehicle = entity.vehicle
+        route_id = resolve_route(vehicle.trip, ctx.static, unknown)
+        if route_id not in ctx.target_route_ids:
+            continue
+        has_position = vehicle.HasField("position")
+        rows.append(
+            {
+                "poll_time_utc": poll_time_utc,
+                "vehicle_id": vehicle.vehicle.id or None,
+                "trip_id": vehicle.trip.trip_id or None,
+                "route_id": route_id,
+                "latitude": vehicle.position.latitude if has_position else None,
+                "longitude": vehicle.position.longitude if has_position else None,
+                "current_stop_sequence": _optional(vehicle, "current_stop_sequence"),
+                "current_status": (
+                    status_type.Name(vehicle.current_status)
+                    if vehicle.HasField("current_status")
+                    else None
+                ),
+                "timestamp_utc": _utc(vehicle.timestamp),
+            }
+        )
+    return rows
+
+
+ROW_BUILDERS = {"trip_updates": trip_update_rows, "vehicle_positions": vehicle_position_rows}
+
+
+def append_rows(rows: list[dict], path: Path, schema: pa.Schema) -> None:
+    """Append rows to a parquet file by rewriting it atomically (parquet cannot append in place)."""
+    table = pa.Table.from_pylist(rows, schema=schema)
+    if path.exists():
+        table = pa.concat_tables([pq.read_table(path, schema=schema), table])
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    pq.write_table(table, tmp)
+    tmp.replace(path)
+
+
+def parse_feed(
+    raw: bytes, feed: str, ctx: ParseContext, poll_time_utc: datetime | None = None
+) -> ParseResult:
+    """Parse a raw GTFS-RT feed; append target-route rows to parsed_dir/<UTC date>/<feed>.parquet.
+
+    A feed whose header timestamp is not newer than the last one saved for it is skipped. The
+    saved timestamp only moves forward after the rows are written.
+    """
+    poll_time_utc = (poll_time_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    message = gtfs_realtime_pb2.FeedMessage()
+    message.ParseFromString(raw)
+    feed_ts = message.header.timestamp
+    last_ts = ctx.feed_times.get(feed)
+    if feed_ts and last_ts is not None and feed_ts <= last_ts:
+        return ParseResult(duplicate=True)
+
+    result = ParseResult()
+    result.rows = ROW_BUILDERS[feed](message, poll_time_utc, ctx, result.unknown_trips)
+    if result.unknown_trips:
+        examples = ", ".join(sorted(result.unknown_trips)[:5])
+        log.warning(
+            "%s %d trips not in static GTFS %s (e.g. %s)",
+            feed,
+            len(result.unknown_trips),
+            ctx.static.version,
+            examples,
+        )
+    if result.rows:
+        result.path = Path(ctx.parsed_dir) / f"{poll_time_utc:%Y-%m-%d}" / f"{feed}.parquet"
+        append_rows(result.rows, result.path, FEED_SCHEMAS[feed])
+    if feed_ts:
+        ctx.feed_times.set(feed, feed_ts)
+    return result
+
+
+def build_parse_context(cfg: dict, root: Path, now_utc: datetime | None = None) -> ParseContext:
+    """Load today's static GTFS (downloading it if needed) and resolve the target route_ids.
+
+    If the download fails, the newest earlier version is used instead.
+    """
+    paths = cfg["paths"]
+    static_dir = root / paths["static_dir"]
+    now_utc = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    try:
+        zip_path = download_static(static_dir, cfg["static"]["url"], now_utc)
+    except (requests.RequestException, ValueError, OSError) as exc:
+        zip_path = latest_version(static_dir, now_utc.date())
+        if zip_path is None:
+            raise
+        log.warning("static GTFS download failed (%s); using %s", type(exc).__name__, zip_path)
+    static = load_static_index(zip_path)
+    short_names = [name for names in cfg["target_routes"].values() for name in names]
+    route_ids, missing = static.route_ids_for(short_names)
+    if missing:
+        log.warning("target routes not in static GTFS %s: %s", static.version, missing)
+    return ParseContext(
+        static=static,
+        target_route_ids=route_ids,
+        feed_times=LastFeedTimes(root / paths["feed_state_file"]),
+        parsed_dir=root / paths["parsed_dir"],
+    )
+
+
+def poll_tick(
+    cfg: dict,
+    raw_dir: Path,
+    api_key: str | None,
+    counter: Counter,
+    dry_run: bool,
+    parse_ctx: ParseContext | None = None,
+) -> None:
+    """Poll each feed once and log one line per feed. Only BudgetExhausted propagates.
+
+    Parsing is skipped when parse_ctx is None (dry runs have fake bytes and no static GTFS).
+    """
+    polling, api = cfg["polling"], cfg["api"]
+    for feed, url in api["feeds"].items():
+        try:
+            raw = request_feed(
+                feed,
+                url,
+                api_key,
+                counter,
+                safety_cap=api["safety_cap"],
+                timeout_s=polling["timeout_s"],
+                retries=polling["retries"],
+                dry_run=dry_run,
+            )
+            poll_time = datetime.now(timezone.utc)
+            path = save_raw(raw, feed, raw_dir, poll_time)  # Log raw, derive later.
+            parsed = "parse=skipped"
+            if parse_ctx is not None:
+                result = parse_feed(raw, feed, parse_ctx, poll_time)
+                parsed = (
+                    "DUPLICATE"
+                    if result.duplicate
+                    else f"rows={len(result.rows)} unknown_trips={len(result.unknown_trips)}"
+                )
+        except BudgetExhausted:
+            raise
+        except Exception as exc:
+            log.error("%s ERR %s requests_today=%d/%d", feed, exc, counter.count, api["daily_cap"])
+        else:
+            log.info(
+                "%s OK %s %s requests_today=%d/%d",
+                feed,
+                path.name,
+                parsed,
+                counter.count,
+                api["daily_cap"],
+            )
+
+
+def run_loop(
+    cfg: dict,
+    root: Path,
+    api_key: str | None,
+    *,
+    dry_run: bool = False,
+    interval_s: float | None = None,
+    max_ticks: int | None = None,
+    clock: Callable[[], datetime] | None = None,
+    parse_ctx: ParseContext | None = None,
+) -> int:
+    """Poll until max_ticks is reached; return 1 if the budget ran out, otherwise 0."""
+    polling, paths = cfg["polling"], cfg["paths"]
+    tz = ZoneInfo(polling["timezone"])
+    clock = clock or (lambda: datetime.now(tz))
+    interval_s = polling["interval_s"] if interval_s is None else interval_s
+    counter = Counter(root / paths["counter_file"], clock)
+    raw_dir = root / paths["raw_dir"]
+
+    ticks = 0
+    while max_ticks is None or ticks < max_ticks:
+        now_local = clock()
+        start_hour = polling["service_start_hour"]
+        if not dry_run and not in_service(now_local, start_hour, polling["service_end_hour"]):
+            wait_s = seconds_until_service(now_local, start_hour)
+            log.info("BLACKOUT sleeping %.0f s until %02d:00 local", wait_s, start_hour)
+            time.sleep(wait_s)
+            continue
+
+        started = time.monotonic()
+        try:
+            poll_tick(cfg, raw_dir, api_key, counter, dry_run, parse_ctx)
+        except BudgetExhausted as exc:
+            log.error("BUDGET_STOP %s", exc)
+            return 1
+        except Exception as exc:
+            log.error("tick failed: %s", exc)
+        ticks += 1
+        if max_ticks is None or ticks < max_ticks:
+            time.sleep(max(0.0, interval_s - (time.monotonic() - started)))
+    return 0
+
+
+def setup_logging(log_file: Path) -> None:
+    """Send this module's INFO logs, with UTC timestamps, to both log_file and stdout."""
+    log_file.parent.mkdir(parents=True, exist_ok=True)
+    formatter = logging.Formatter("%(asctime)sZ %(levelname)s %(message)s", "%Y-%m-%dT%H:%M:%S")
+    formatter.converter = time.gmtime
+    log.setLevel(logging.INFO)
+    for handler in (
+        logging.FileHandler(log_file, encoding="utf-8"),
+        logging.StreamHandler(sys.stdout),
+    ):
+        handler.setFormatter(formatter)
+        log.addHandler(handler)
+
+
+def parse_args(argv: list[str] | None = None) -> tuple[argparse.ArgumentParser, argparse.Namespace]:
+    """Parse the command line and return both the parser and the arguments."""
+    parser = argparse.ArgumentParser(description="Poll TransLink GTFS-Realtime feeds.")
+    parser.add_argument(
+        "--dry-run", action="store_true", help="no network, fake bytes, ignores the blackout"
+    )
+    parser.add_argument("--interval", type=float, help="override the polling interval in seconds")
+    parser.add_argument("--max-ticks", type=int, help="stop after N loops")
+    return parser, parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Validate the settings, set up logging, and run the polling loop."""
+    parser, args = parse_args(argv)
+    root = find_repo_root()
+    cfg = load_config(root)
+    interval_s = cfg["polling"]["interval_s"] if args.interval is None else args.interval
+    try:
+        check_interval(interval_s, args.dry_run)
+    except ValueError as exc:
+        parser.error(str(exc))
+
+    load_dotenv(root / ".env")
+    api_key = os.environ.get("TRANSLINK_API_KEY")
+    if not api_key and not args.dry_run:
+        print("TRANSLINK_API_KEY is not set; add it to .env or use --dry-run", file=sys.stderr)
+        return 2
+
+    setup_logging(root / cfg["paths"]["log_file"])
+    parse_ctx = None if args.dry_run else build_parse_context(cfg, root)
+    return run_loop(
+        cfg,
+        root,
+        api_key,
+        dry_run=args.dry_run,
+        interval_s=interval_s,
+        max_ticks=args.max_ticks,
+        parse_ctx=parse_ctx,
+    )
+
+
+if __name__ == "__main__":
+    sys.exit(main())

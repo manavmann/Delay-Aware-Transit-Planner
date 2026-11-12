@@ -218,3 +218,50 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Secrets
+.env
+.env.*
+!.env.example
+*.key
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Jupyter
+.ipynb_checkpoints/
+
+# Data and outputs 
+data/*
+!data/sample/
+!data/README.md
+models/
+outputs/
+logs/
+*.parquet
+!data/sample/*.parquet
+*.pb
+*.pb.gz
+*.zip
+*.duckdb
+
+# AI tool config (local only)
+.claude/
+CLAUDE.md
+CLAUDE.local.md
+
+# Editors / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Keep the models source package (the models/ rule above is for artifacts)
+!src/transit/models/
