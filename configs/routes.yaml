@@ -1,0 +1,33 @@
+target_routes:
+  # Public route numbers (route_short_name), mapped to TransLink's internal route_id through the
+  # static GTFS routes.txt. Numbers under 100 are zero-padded there (e.g. "019", not "19"), so
+  # write them that way. Check with: python scripts/check_routes.py
+  sfu_burnaby: ["143", "144", "145", "R5"]
+  burnaby_exchanges: ["110", "119", "130", "136", "180"]
+  surrey: ["R1", "320", "321", "335", "502", "503", "323", "324", "337", "373", "501"]
+
+polling:
+  interval_s: 150
+  timezone: America/Vancouver
+  service_start_hour: 5
+  service_end_hour: 1 # blackout is 01:00-04:59 local
+  timeout_s: 20
+  retries: 2 # every retry counts against the budget
+
+api:
+  daily_cap: 1000
+  safety_cap: 990
+  feeds:
+    trip_updates: https://gtfsapi.translink.ca/v3/gtfsrealtime
+    vehicle_positions: https://gtfsapi.translink.ca/v3/gtfsposition
+
+static:
+  url: https://gtfs-static.translink.ca/gtfs/google_transit.zip # no API key, not counted
+
+paths:
+  raw_dir: data/raw
+  parsed_dir: data/parsed
+  static_dir: data/static
+  counter_file: logs/request_count.json
+  feed_state_file: logs/last_feed_time.json
+  log_file: logs/logger.log

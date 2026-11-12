@@ -1,0 +1,12 @@
+# Window dates are fixed once chosen; never tune on a test window.
+# NOTE: these dates are placeholders until the data source and date range are settled.
+# When they are re-based, change them once, deliberately, and record the change in this comment.
+
+milestone1:
+  train: { start: 2026-10-11, end: 2026-10-24 }
+  test: { start: 2026-10-25, end: 2026-10-31 }
+
+final:
+  train: { start: 2026-10-11, end: 2026-11-07 }
+  calibration: { start: 2026-11-08, end: 2026-11-14 }
+  held_out_test: { start: 2026-11-15, end: 2026-11-21 }
