@@ -1,0 +1,288 @@
+# Running the logger 24/7 on an Ubuntu 24.04 server
+
+These steps start on a Windows PC and end with the logger running as a service on a cloud
+server, with a health check that warns you on Discord. Do them in order.
+
+Two placeholders appear below. Replace them with your own values every time:
+
+| Placeholder | What it is | Example |
+|---|---|---|
+| `<SERVER_USER>` | the login user your cloud provider gives you | `ubuntu` (AWS, Oracle), `root` (DigitalOcean) |
+| `<SERVER_IP>` | the server's public IP address | `203.0.113.25` |
+
+Commands in **PowerShell** boxes run on Windows. Commands in **bash** boxes run on the server
+(after step 1 connects you to it).
+
+---
+
+## 1. Create an SSH key on Windows and connect
+
+Open PowerShell and create a key. Press Enter to accept the default file location. A
+passphrase is optional but recommended.
+
+```powershell
+ssh-keygen -t ed25519 -C "transit-logger-laptop"
+```
+
+Print the **public** key (the `.pub` file; never share the file without `.pub`):
+
+```powershell
+Get-Content $env:USERPROFILE\.ssh\id_ed25519.pub
+```
+
+Paste that line into your cloud provider's "SSH keys" field when you create the Ubuntu 24.04
+server. Then connect. Type `yes` the first time it asks about the host fingerprint.
+
+```powershell
+ssh <SERVER_USER>@<SERVER_IP>
+```
+
+Everything from step 2 to step 9 runs inside this SSH session.
+
+## 2. Install Python, venv and git
+
+Ubuntu 24.04 ships Python 3.12, which meets the 3.11+ requirement. `libgomp1` is needed by
+LightGBM; `curl` and `tzdata` are used by the health check.
+
+```bash
+sudo apt update && sudo apt upgrade -y
+sudo apt install -y python3 python3-venv python3-pip git curl tzdata libgomp1
+python3 --version
+```
+
+The last line must print `Python 3.11` or newer.
+
+## 3. Clone the private repo with a read-only deploy key
+
+A deploy key lets this one server read this one repository and nothing else. Create it **on
+the server**:
+
+```bash
+ssh-keygen -t ed25519 -f ~/.ssh/transit_deploy -N "" -C "transit-logger-server"
+cat ~/.ssh/transit_deploy.pub
+```
+
+Copy the printed line, then on GitHub:
+
+1. Open the repo, then **Settings > Deploy keys > Add deploy key**.
+2. Title: `transit-logger-server`. Key: paste the line.
+3. Leave **Allow write access unchecked** (read-only). Click **Add key**.
+
+Tell SSH to use that key for GitHub, then test it:
+
+```bash
+cat >> ~/.ssh/config <<'EOF'
+Host github.com
+  HostName github.com
+  User git
+  IdentityFile ~/.ssh/transit_deploy
+  IdentitiesOnly yes
+EOF
+chmod 600 ~/.ssh/config
+ssh -T git@github.com
+```
+
+The first time, check that the fingerprint shown is
+`SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU` (GitHub's ED25519 key; also listed in
+GitHub's docs under "GitHub's SSH key fingerprints"), then type `yes`. Success looks like
+`Hi manavmann/Delay-Aware-Transit-Planner! You've successfully authenticated...`.
+
+Clone into your home folder:
+
+```bash
+cd ~
+git clone git@github.com:manavmann/Delay-Aware-Transit-Planner.git
+cd ~/Delay-Aware-Transit-Planner
+```
+
+If the logger code is not merged into `main` yet, switch to the branch that has it, for
+example `git checkout manav/scaffold`.
+
+## 4. Create `.env` (the API key) on the server
+
+```bash
+cd ~/Delay-Aware-Transit-Planner
+nano .env
+```
+
+Type these lines, using your real key. The second line is optional (see step 8):
+
+```
+TRANSLINK_API_KEY=your_key_here
+DISCORD_WEBHOOK_URL=https://discord.com/api/webhooks/...
+```
+
+Save with `Ctrl+O`, Enter, then exit with `Ctrl+X`. Make it readable only by you:
+
+```bash
+chmod 600 .env
+ls -l .env
+```
+
+`ls` should show `-rw-------`. `.env` is in `.gitignore`. **Never commit it, paste it into
+chat, or copy it anywhere else.**
+
+## 5. Create the venv and install the code
+
+```bash
+cd ~/Delay-Aware-Transit-Planner
+python3 -m venv .venv
+.venv/bin/pip install --upgrade pip
+.venv/bin/pip install -r requirements.txt
+.venv/bin/pip install -e .
+```
+
+## 6. Run the tests and a dry run, then delete the dry-run output
+
+```bash
+cd ~/Delay-Aware-Transit-Planner
+.venv/bin/python -m pytest -q
+.venv/bin/python -m transit.logger.poll --dry-run --max-ticks 3 --interval 2
+```
+
+The dry run makes no network calls, but it writes fake files to `data/raw/` and adds fake
+requests to the counter in `logs/`. Delete both so they don't pollute real data or the daily
+request count:
+
+```bash
+rm -rf data/raw logs
+ls data
+```
+
+`ls data` should now show only `README.md` and `sample`.
+
+## 7. Install and start the systemd service
+
+This fills in the placeholders in `deploy/transit-logger.service` with your user and repo path,
+and installs it:
+
+```bash
+cd ~/Delay-Aware-Transit-Planner
+sed -e "s|__SERVER_USER__|$USER|g" -e "s|__REPO_DIR__|$HOME/Delay-Aware-Transit-Planner|g" \
+  deploy/transit-logger.service | sudo tee /etc/systemd/system/transit-logger.service > /dev/null
+grep -c "__" /etc/systemd/system/transit-logger.service
+```
+
+The `grep` line must print `0` (no placeholders left). Then:
+
+```bash
+sudo systemctl daemon-reload
+sudo systemctl enable --now transit-logger
+systemctl status transit-logger
+```
+
+`status` should say `active (running)`. Press `q` to leave it. Watch the live log:
+
+```bash
+journalctl -u transit-logger -f
+```
+
+Within a few minutes (outside 01:00-04:59 Vancouver time) you should see lines like
+`trip_updates OK trip_updates_183000.pb.gz rows=412 unknown_trips=0 requests_today=2/1000`,
+then one pair every 150 seconds. Press `Ctrl+C` to stop *watching*; the service keeps running.
+
+- `ERR HTTP 403` means TransLink rejected the key. Stop the service
+  (`sudo systemctl stop transit-logger`), fix `.env`, then `sudo systemctl start transit-logger`.
+- `BLACKOUT sleeping ...` is normal between 01:00 and 04:59 Vancouver time.
+
+Once the first OK lines appear, the static GTFS has been downloaded. Confirm all target routes
+map to a route_id:
+
+```bash
+.venv/bin/python scripts/check_routes.py
+```
+
+## 8. Add the health-check cron job
+
+`deploy/health_check.sh` warns if `logs/logger.log` has no OK line in the last 6 minutes
+during 05:00-01:00 Vancouver time (it stays quiet for the first 10 minutes after 05:00 while
+the logger wakes up). If `DISCORD_WEBHOOK_URL` is set in `.env`, the warning is also posted to
+Discord. To create a webhook: in your Discord server, **Server Settings > Integrations >
+Webhooks > New Webhook > Copy Webhook URL**, and put it in `.env` (step 4).
+
+Add the job (runs every 10 minutes and appends any warnings to `logs/health_check.log`):
+
+```bash
+(crontab -l 2>/dev/null; echo "*/10 * * * * /bin/bash $HOME/Delay-Aware-Transit-Planner/deploy/health_check.sh >> $HOME/Delay-Aware-Transit-Planner/logs/health_check.log 2>&1") | crontab -
+crontab -l
+```
+
+Run it once by hand. Exit code `0` means healthy (or outside service hours), `1` means it
+printed a warning:
+
+```bash
+bash ~/Delay-Aware-Transit-Planner/deploy/health_check.sh; echo "exit code $?"
+```
+
+Optional: send a test message to check the webhook works:
+
+```bash
+cd ~/Delay-Aware-Transit-Planner
+curl -H "Content-Type: application/json" -d '{"content": "test from transit server"}' \
+  "$(grep '^DISCORD_WEBHOOK_URL=' .env | cut -d= -f2-)"
+```
+
+## 9. Time zone: leave the server on UTC
+
+The code uses `America/Vancouver` internally for the blackout, the daily request counter and
+the static GTFS check, and stores every timestamp in UTC. So the server's own clock can stay
+on UTC (the cloud default; `timedatectl` shows it). Log lines end in `Z` because they are UTC.
+Keep `tzdata` up to date with normal `sudo apt upgrade` runs.
+
+## 10. Stop the Windows logger
+
+> [!WARNING]
+> **As soon as the server shows OK lines, stop the logger on your Windows PC** (press `Ctrl+C`
+> in its window).
+>
+> **Never run two loggers with the same key.** Each logger counts only its own requests. Two
+> loggers make about 2 × 960 = **~1,920 requests/day**, over TransLink's **1,000/day cap**,
+> and neither one knows the other exists.
+
+## 11. Copy the data to Windows every week
+
+Run this in **PowerShell on Windows**. It copies the server's data and logs into a new dated
+folder under `transit-server-data` in your user folder, kept separate from the repo's
+`data/raw` (which is for the simulated archive backfill):
+
+```powershell
+$dest = "$env:USERPROFILE\transit-server-data\$(Get-Date -Format yyyy-MM-dd)"
+New-Item -ItemType Directory -Force $dest | Out-Null
+scp -r "<SERVER_USER>@<SERVER_IP>:Delay-Aware-Transit-Planner/data" "<SERVER_USER>@<SERVER_IP>:Delay-Aware-Transit-Planner/logs" $dest
+```
+
+This copies everything each time, so later copies take longer. To see how much there is first,
+run `du -sh ~/Delay-Aware-Transit-Planner/data` on the server, and use `df -h` to check the
+server's free disk space now and then. Upload the copy to the team Google Drive; data never
+goes in git.
+
+## 12. Update the code later
+
+On the server:
+
+```bash
+cd ~/Delay-Aware-Transit-Planner
+git pull
+.venv/bin/pip install -r requirements.txt
+sudo systemctl restart transit-logger
+journalctl -u transit-logger -n 20
+```
+
+The `pip install` line only matters if `requirements.txt` changed, but it is safe to run
+every time. If `deploy/transit-logger.service` itself changed, repeat the `sed ... | sudo tee`
+command from step 7 and run `sudo systemctl daemon-reload` before the restart.
+
+## If the service keeps stopping
+
+The service restarts 30 seconds after any crash, but gives up after 5 failed starts in 10
+minutes (each start downloads the static GTFS, about 16 MB, so it should not loop forever). The
+health check will then warn you. Find the cause, then start it again:
+
+```bash
+journalctl -u transit-logger -n 50
+sudo systemctl reset-failed transit-logger
+sudo systemctl start transit-logger
+```
+
+A common cause is `BUDGET_STOP`: the day's request budget is used up. The count resets at
+midnight Vancouver time; start the service again after that.

@@ -1,0 +1,32 @@
+# systemd unit for the TransLink GTFS-Realtime logger. Install steps: deploy/SETUP.md, step 7.
+#
+# PLACEHOLDERS - replace both before installing (SETUP.md does it with one sed command):
+#   __SERVER_USER__  the Linux user that owns the repo, e.g. ubuntu
+#   __REPO_DIR__     absolute path of the cloned repo, e.g. /home/ubuntu/Delay-Aware-Transit-Planner
+#
+# The logger reads TRANSLINK_API_KEY from __REPO_DIR__/.env and handles the 01:00-04:59
+# blackout itself, so this unit simply keeps it running.
+
+[Unit]
+Description=TransLink GTFS-Realtime logger (CMPT 310 Group 6)
+Wants=network-online.target
+After=network-online.target
+# Every start downloads the static GTFS zip (~16 MB). If the logger keeps exiting (for example
+# the daily request budget is used up, or .env has no key), stop after 5 failed starts in
+# 10 minutes instead of restarting forever. The health check then reports it. Recover with:
+#   sudo systemctl reset-failed transit-logger && sudo systemctl start transit-logger
+StartLimitIntervalSec=600
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=__SERVER_USER__
+WorkingDirectory=__REPO_DIR__
+ExecStart=__REPO_DIR__/.venv/bin/python -m transit.logger.poll
+Restart=always
+RestartSec=30
+# Print log lines straight away so journalctl shows them live.
+Environment=PYTHONUNBUFFERED=1
+
+[Install]
+WantedBy=multi-user.target

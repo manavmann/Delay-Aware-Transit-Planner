@@ -43,6 +43,13 @@ On Mac/Linux, use `.venv/bin/python` instead.
 **Never run `--dry-run` on the logging machine.** It writes fake files to `data/raw/` and
 increments the real request counter in `logs/request_count.json`.
 
+## Running the logger
+
+The real logger runs 24/7 on an Ubuntu cloud server as a systemd service, with a cron health
+check that can alert a Discord channel. Follow [deploy/SETUP.md](deploy/SETUP.md) step by step.
+
+Only one logger may use a given API key at a time; two would exceed the 1,000 requests/day cap.
+
 ## Checks
 
 ```powershell

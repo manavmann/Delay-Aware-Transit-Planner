@@ -252,10 +252,6 @@ logs/
 *.zip
 *.duckdb
 
-# AI tool config (local only)
-.claude/
-CLAUDE.md
-CLAUDE.local.md
 
 # Editors / OS
 .vscode/

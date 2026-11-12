@@ -1,8 +1,10 @@
 target_routes:
-  # ~10 more exchange routes (Lougheed, Metrotown, Production Way-University, Surrey Central)
-  # must be confirmed against static routes.txt.
+  # Public route numbers (route_short_name), mapped to TransLink's internal route_id through the
+  # static GTFS routes.txt. Numbers under 100 are zero-padded there (e.g. "019", not "19"), so
+  # write them that way. Check with: python scripts/check_routes.py
   sfu_burnaby: ["143", "144", "145", "R5"]
-  sfu_surrey: ["R1", "320", "321", "335", "502", "503"]
+  burnaby_exchanges: ["110", "119", "130", "136", "180"]
+  surrey: ["R1", "320", "321", "335", "502", "503", "323", "324", "337", "373", "501"]
 
 polling:
   interval_s: 150
