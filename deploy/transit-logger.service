@@ -11,9 +11,10 @@
 Description=TransLink GTFS-Realtime logger (CMPT 310 Group 6)
 Wants=network-online.target
 After=network-online.target
-# Every start downloads the static GTFS zip (~16 MB). If the logger keeps exiting (for example
-# the daily request budget is used up, or .env has no key), stop after 5 failed starts in
-# 10 minutes instead of restarting forever. The health check then reports it. Recover with:
+# A start downloads the static GTFS zip (~16 MB) unless today's version is already saved. If the
+# logger keeps exiting (for example .env has no key), stop after 5 failed starts in 10 minutes
+# instead of restarting forever. BUDGET_STOP and AUTH_FAIL do not exit; the logger sleeps
+# through them. The health check reports a stopped service. Recover with:
 #   sudo systemctl reset-failed transit-logger && sudo systemctl start transit-logger
 StartLimitIntervalSec=600
 StartLimitBurst=5

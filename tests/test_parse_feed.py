@@ -282,6 +282,38 @@ def test_build_parse_context_falls_back_to_saved_static(tmp_path, monkeypatch, c
     assert "target routes not in static GTFS" in caplog.text
 
 
+def test_startup_skips_download_when_today_is_saved(tmp_path, monkeypatch, caplog):
+    """A version dated today (UTC) is loaded with no download; the next local day downloads."""
+    now = datetime(2026, 11, 5, 12, tzinfo=VANCOUVER)  # 20:00 UTC, same date
+    save_version(tmp_path, "2026-11-05", gtfs_zip("6641"))
+    monkeypatch.setattr(
+        "transit.gtfs.static.requests.get", lambda *a, **k: pytest.fail("downloaded at startup")
+    )
+    with caplog.at_level(logging.INFO, logger="transit.logger.poll"):
+        ctx = poll.build_parse_context(CFG, tmp_path, now)
+    assert (ctx.static.version, ctx.target_route_ids) == ("2026-11-05", {"6641"})
+    assert "skipped the startup download" in caplog.text
+    poll.refresh_static(ctx, CFG, tmp_path, now + timedelta(hours=10))  # 22:00, same local day
+
+    downloads = []
+    monkeypatch.setattr(
+        "transit.gtfs.static.requests.get",
+        lambda *a, **k: downloads.append(1) or FakeStream(gtfs_zip("6641")),
+    )
+    poll.refresh_static(ctx, CFG, tmp_path, now + timedelta(days=1))
+    assert downloads == [1]
+
+
+def test_startup_downloads_when_only_older_versions_exist(tmp_path, monkeypatch):
+    """With only an older version saved, startup still checks for a new one."""
+    save_version(tmp_path, "2026-11-04", gtfs_zip("6641"))
+    monkeypatch.setattr(
+        "transit.gtfs.static.requests.get", lambda *a, **k: FakeStream(gtfs_zip("7777"))
+    )
+    ctx = poll.build_parse_context(CFG, tmp_path, datetime(2026, 11, 5, 12, tzinfo=VANCOUVER))
+    assert (ctx.static.version, ctx.target_route_ids) == ("2026-11-05", {"7777"})
+
+
 def test_refresh_switches_to_a_changed_static_once_per_day(tmp_path, monkeypatch):
     """A changed zip becomes a new dated version and the mapping is rebuilt in place."""
     save_version(tmp_path, "2026-11-04", gtfs_zip("6641"))
