@@ -234,6 +234,40 @@ def test_unknown_trip_is_dropped_and_counted():
     assert report.removed["unknown_trip"] == 1 and all(k[0] != "GHOST" for k in rows)
 
 
+def no_sequence(poll, trip, stop_id):
+    """Return a trip_updates row that names a stop but has no stop_sequence."""
+    return {**tu(poll, trip, None, local(8, 3)), "stop_id": stop_id}
+
+
+def test_missing_stop_sequence_is_its_own_rule():
+    """Rows with no stop_sequence count once per (trip, stop) and are part of reconstructed."""
+    rows_in = t1_run() + [
+        no_sequence(local(7, 55), "T1", "S9"),
+        no_sequence(local(7, 57, 30), "T1", "S9"),  # same stop again: still one
+        no_sequence(local(7, 55), "T1", "S8"),
+    ]
+    rows, report = run(rows_in)
+    assert report.removed["missing_stop_sequence"] == 2
+    assert report.reconstructed == 5 and report.final == 3 and len(rows) == 3
+
+
+def test_missing_stop_sequence_not_counted_when_also_keyed():
+    """A stop also listed with a sequence in another poll is already an event, not a removal."""
+    rows_in = t1_run()
+    for r in rows_in:
+        if r["trip_id"] == "T1" and r["stop_sequence"] == 1:
+            r["stop_id"] = "S1"
+    rows, report = run(rows_in + [no_sequence(local(7, 55), "T1", "S1")])
+    assert report.removed["missing_stop_sequence"] == 0 and report.reconstructed == 3
+
+
+def test_only_missing_stop_sequence_rows_give_empty_table():
+    """With no keyable rows, the table is empty but the removal is still reported."""
+    rows, report = run([filler(local(7, 55)), no_sequence(local(7, 55), "T1", "S9")])
+    assert rows == {} and report.reconstructed == 1
+    assert report.removed["missing_stop_sequence"] == 1 and report.final == 0
+
+
 def test_vehicle_position_fallback_when_no_prediction():
     """With no predicted time, a vehicle STOPPED_AT the stop gives the label."""
     rows_in = t1_run()

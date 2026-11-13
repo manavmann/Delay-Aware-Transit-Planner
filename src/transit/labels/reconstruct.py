@@ -8,6 +8,8 @@ only labelled once it is resolved: a later trip_updates poll no longer lists it,
 position shows the bus at or past it.
 
 Rows are removed by these rules, in this order, and each count is reported:
+  missing_stop_sequence listed with no stop_sequence, so it cannot be keyed (one row per distinct
+                        trip_id and stop_id, unless that stop is also listed with a sequence)
   unknown_trip          trip_id not in the static schedule
   unknown_stop_sequence stop_sequence not in stop_times.txt for that trip
   canceled_or_skipped   stop (or whole trip) CANCELED or SKIPPED in its last listing
@@ -53,6 +55,7 @@ MAX_DELAY_S = 3600
 VP_WINDOW_S = 3600
 DROPPED_STATUSES = frozenset({"CANCELED", "SKIPPED"})
 RULES = (
+    "missing_stop_sequence",
     "unknown_trip",
     "unknown_stop_sequence",
     "canceled_or_skipped",
@@ -223,6 +226,21 @@ def _vehicle_arrivals(events: pd.DataFrame, vp: pd.DataFrame) -> tuple[np.ndarra
     return vp_arrival, stopped, stopped_poll
 
 
+def _count_missing_sequence(tu: pd.DataFrame) -> int:
+    """Count stop events listed only without a stop_sequence.
+
+    Each distinct (trip_id, stop_id) among rows with no stop_sequence counts once, unless the
+    same trip and stop is also listed with a sequence (then it is already a keyed event).
+    """
+    missing = tu["stop_sequence"].isna()
+    if not missing.any():
+        return 0
+    pairs = tu[["trip_id", "stop_id"]].fillna({"stop_id": ""})
+    keyed = set(map(tuple, pairs[~missing].to_numpy()))
+    unkeyed = set(map(tuple, pairs[missing].to_numpy()))
+    return len(unkeyed - keyed)
+
+
 def _timestamps(ms: np.ndarray) -> pa.Array:
     """Turn UTC milliseconds (NaN = null) into a timestamp[ms, UTC] array."""
     mask = np.isnan(ms)
@@ -248,17 +266,14 @@ def reconstruct(
     tu = _frame(trip_updates)
     poll_ms = np.unique(tu["poll_time_utc"].to_numpy("float64"))
     tu = tu[tu["start_date"] == service_date.strftime("%Y%m%d")]
-    no_sequence = int(tu["stop_sequence"].isna().sum())
-    if no_sequence:
-        log.warning(
-            "%s: %d trip_update rows without stop_sequence ignored", service_date, no_sequence
-        )
-    tu = tu.dropna(subset=["trip_id", "stop_sequence"])
+    tu = tu.dropna(subset=["trip_id"])
+    report.removed["missing_stop_sequence"] = _count_missing_sequence(tu)
+    tu = tu.dropna(subset=["stop_sequence"])
     tu = tu.assign(stop_sequence=tu["stop_sequence"].astype("int64"))
     tu = tu.sort_values(["trip_id", "stop_sequence", "poll_time_utc"], kind="stable")
     # The last listing of each stop as upcoming carries the label.
     events = tu.groupby(["trip_id", "stop_sequence"], sort=False).tail(1).reset_index(drop=True)
-    report.reconstructed = len(events)
+    report.reconstructed = len(events) + report.removed["missing_stop_sequence"]
     if events.empty:
         return ARRIVALS_SCHEMA.empty_table(), report
 
@@ -307,7 +322,7 @@ def reconstruct(
         "delay_outlier": (delay_s < MIN_DELAY_S) | (delay_s > MAX_DELAY_S),
     }
     keep = np.ones(len(events), dtype=bool)
-    for rule in RULES:
+    for rule in rule_masks:  # missing_stop_sequence was counted before keying
         removed = rule_masks[rule] & keep
         report.removed[rule] = int(removed.sum())
         keep &= ~removed
