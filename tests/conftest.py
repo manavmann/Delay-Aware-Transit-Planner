@@ -23,6 +23,10 @@ STOPS = {
 }
 
 
+# Public route numbers for the fixture's route_ids (the heatmap labels rows by these).
+ROUTES_TXT = "route_id,route_short_name\nR1,145\nR2,R5\n"
+
+
 def _gtfs_time(seconds: int) -> str:
     """Return HH:MM:SS for seconds after GTFS time zero (hours may exceed 24)."""
     return f"{seconds // 3600:02d}:{seconds % 3600 // 60:02d}:{seconds % 60:02d}"
@@ -89,6 +93,7 @@ def data_root(tmp_path: Path):
     with zipfile.ZipFile(folder / "google_transit.zip", "w") as archive:
         archive.writestr("stop_times.txt", stop_times)
         archive.writestr("trips.txt", trips)
+        archive.writestr("routes.txt", ROUTES_TXT)
     return tmp_path
 
 
