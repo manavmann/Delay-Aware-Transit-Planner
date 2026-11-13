@@ -867,8 +867,33 @@ def install_secret_masking() -> None:
     logging.setLogRecordFactory(factory)
 
 
+LOG_LOCAL_TZ = ZoneInfo("America/Vancouver")
+
+
+class LogFormatter(logging.Formatter):
+    """Format lines as "2026-11-13T07:43:21Z [00:43:21 PT] INFO message".
+
+    The UTC timestamp comes first and is what deploy/health_check.sh parses; the local
+    America/Vancouver time in brackets is only there for reading.
+    """
+
+    def __init__(self) -> None:
+        """Use the UTC timestamp format the health check expects."""
+        super().__init__(
+            "%(asctime)sZ [%(local_time)s PT] %(levelname)s %(message)s", "%Y-%m-%dT%H:%M:%S"
+        )
+        self.converter = time.gmtime
+
+    def format(self, record: logging.LogRecord) -> str:
+        """Add the record's local time of day, then format as usual."""
+        record.local_time = datetime.fromtimestamp(record.created, LOG_LOCAL_TZ).strftime(
+            "%H:%M:%S"
+        )
+        return super().format(record)
+
+
 def setup_logging(log_file: Path) -> None:
-    """Send this module's INFO logs, with UTC timestamps, to both log_file and stdout.
+    """Send this module's INFO logs, with UTC and local timestamps, to both log_file and stdout.
 
     Every handler gets a SecretFilter, so API keys and webhook URLs never reach the log. The root
     logger gets one too, and so does every new log record (see install_secret_masking), so the
@@ -876,8 +901,7 @@ def setup_logging(log_file: Path) -> None:
     """
     install_secret_masking()
     log_file.parent.mkdir(parents=True, exist_ok=True)
-    formatter = logging.Formatter("%(asctime)sZ %(levelname)s %(message)s", "%Y-%m-%dT%H:%M:%S")
-    formatter.converter = time.gmtime
+    formatter = LogFormatter()
     log.setLevel(logging.INFO)
     for handler in (
         logging.FileHandler(log_file, encoding="utf-8"),

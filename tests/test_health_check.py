@@ -20,9 +20,12 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-def log_line(when, feed="trip_updates", status="OK"):
-    """Return one logger.log line in the logger's format (UTC timestamp with a Z)."""
+def log_line(when, feed="trip_updates", status="OK", local=True):
+    """Return one logger.log line: UTC timestamp with a Z, then (unless local=False, the older
+    format) the Vancouver time in brackets."""
     stamp = when.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    if local:
+        stamp += when.astimezone(VANCOUVER).strftime(" [%H:%M:%S PT]")
     return f"{stamp} INFO {feed} {status} {feed}_x.pb.gz requests_today=1/1000"
 
 
@@ -53,6 +56,20 @@ def test_recent_ok_line_is_healthy(tmp_path):
     """An OK line from 2 minutes ago passes quietly."""
     result = run_check(tmp_path, EVENING, [log_line(EVENING - timedelta(minutes=2))])
     assert (result.returncode, result.stdout) == (0, "")
+
+
+def test_older_lines_without_local_time_still_count(tmp_path):
+    """Lines written before the [HH:MM:SS PT] part was added are still read."""
+    line = log_line(EVENING - timedelta(minutes=2), local=False)
+    result = run_check(tmp_path, EVENING, [line])
+    assert (result.returncode, result.stdout) == (0, "")
+
+
+def test_stale_new_format_line_reports_utc_timestamp(tmp_path):
+    """The age comes from the leading UTC timestamp, which the warning quotes."""
+    result = run_check(tmp_path, EVENING, [log_line(EVENING - timedelta(minutes=9))])
+    assert result.returncode == 1
+    assert "last OK line is 9 min old (2026-11-12T02:51:00Z)" in result.stdout
 
 
 def test_stale_ok_line_warns(tmp_path):
