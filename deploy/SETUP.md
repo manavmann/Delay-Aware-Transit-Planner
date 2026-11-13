@@ -181,8 +181,9 @@ Within a few minutes (outside 01:00-04:59 Vancouver time) you should see lines l
 `trip_updates OK trip_updates_183000.pb.gz rows=412 unknown_trips=0 requests_today=2/1000`,
 then one pair every 150 seconds. Press `Ctrl+C` to stop *watching*; the service keeps running.
 
-- `ERR HTTP 403` means TransLink rejected the key. Stop the service
-  (`sudo systemctl stop transit-logger`), fix `.env`, then `sudo systemctl start transit-logger`.
+- `ERR HTTP 403 (key rejected, not retried)` means TransLink rejected the key. After 3 such
+  ticks the logger logs `AUTH_FAIL` and pauses for an hour. Fix `.env`, then
+  `sudo systemctl restart transit-logger`.
 - `BLACKOUT sleeping ...` is normal between 01:00 and 04:59 Vancouver time.
 
 Once the first OK lines appear, the static GTFS has been downloaded. Confirm all target routes
@@ -241,20 +242,34 @@ Keep `tzdata` up to date with normal `sudo apt upgrade` runs.
 
 ## 11. Copy the data to Windows every week
 
-Run this in **PowerShell on Windows**. It copies the server's data and logs into a new dated
-folder under `transit-server-data` in your user folder, kept separate from the repo's
-`data/raw` (which is for the simulated archive backfill):
+`scripts/pull_data.ps1` copies only the date folders you don't have yet. It lists the server's
+`data/raw`, `data/parsed` and `data/static` date folders over ssh, compares them with your local
+copy, and `scp`s only the missing ones. Today's folder (UTC date) is skipped because the logger
+is still writing it; it is picked up next time.
+
+The first time, open `scripts\pull_data.ps1` in your Windows copy of the repo and set
+`$SERVER` at the top to `<SERVER_USER>@<SERVER_IP>` with your real values. `$REPO_DIR` is
+already right if you cloned into your home folder in step 3. Then, every week, run this in
+**PowerShell on Windows** from the repo folder:
 
 ```powershell
-$dest = "$env:USERPROFILE\transit-server-data\$(Get-Date -Format yyyy-MM-dd)"
-New-Item -ItemType Directory -Force $dest | Out-Null
-scp -r "<SERVER_USER>@<SERVER_IP>:Delay-Aware-Transit-Planner/data" "<SERVER_USER>@<SERVER_IP>:Delay-Aware-Transit-Planner/logs" $dest
+powershell -ExecutionPolicy Bypass -File scripts\pull_data.ps1
 ```
 
-This copies everything each time, so later copies take longer. To see how much there is first,
-run `du -sh ~/Delay-Aware-Transit-Planner/data` on the server, and use `df -h` to check the
-server's free disk space now and then. Upload the copy to the team Google Drive; data never
-goes in git.
+(`-ExecutionPolicy Bypass` applies only to this one run; Windows blocks .ps1 files by default.)
+
+The copies go to `transit-server-data\raw`, `\parsed` and `\static` in your user folder, kept
+separate from the repo's `data/raw` (which is for the simulated archive backfill). If a copy is
+interrupted, just run the script again: unfinished folders end in `.partial` and are redone.
+
+The logs are small, so copy them whole when you need them (for example for the report):
+
+```powershell
+scp -r "<SERVER_USER>@<SERVER_IP>:Delay-Aware-Transit-Planner/logs" "$env:USERPROFILE\transit-server-data\"
+```
+
+Use `df -h` on the server now and then to check its free disk space. Upload the copies to the
+team Google Drive; data never goes in git.
 
 ## 12. Update the code later
 
@@ -272,11 +287,23 @@ The `pip install` line only matters if `requirements.txt` changed, but it is saf
 every time. If `deploy/transit-logger.service` itself changed, repeat the `sed ... | sudo tee`
 command from step 7 and run `sudo systemctl daemon-reload` before the restart.
 
+## When the logger pauses by itself
+
+Two situations make the logger pause instead of exiting. Both are logged, posted to Discord if
+`DISCORD_WEBHOOK_URL` is set, and the health check also warns while they last (no OK lines):
+
+- `AUTH_FAIL`: every feed got HTTP 401/403 (key rejected) for 3 ticks in a row. A rejected
+  request is never retried and counts once. The logger sleeps 60 minutes, then tries again.
+  Fix the key in `.env`, then `sudo systemctl restart transit-logger` to resume at once.
+- `BUDGET_STOP`: the day's safety cap (990 requests) is reached. The logger sleeps until 00:05
+  Vancouver time, when the count has reset, and continues on its own. Nothing to do.
+
 ## If the service keeps stopping
 
 The service restarts 30 seconds after any crash, but gives up after 5 failed starts in 10
-minutes (each start downloads the static GTFS, about 16 MB, so it should not loop forever). The
-health check will then warn you. Find the cause, then start it again:
+minutes, so a broken setup cannot loop forever. A restart only downloads the static GTFS
+(about 16 MB) if today's version is not saved yet. The health check will warn you. Find the
+cause, then start it again:
 
 ```bash
 journalctl -u transit-logger -n 50
@@ -284,5 +311,4 @@ sudo systemctl reset-failed transit-logger
 sudo systemctl start transit-logger
 ```
 
-A common cause is `BUDGET_STOP`: the day's request budget is used up. The count resets at
-midnight Vancouver time; start the service again after that.
+A common cause is a missing `TRANSLINK_API_KEY` in `.env`.

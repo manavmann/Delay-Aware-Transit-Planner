@@ -25,7 +25,13 @@ import yaml
 from dotenv import load_dotenv
 from google.transit import gtfs_realtime_pb2
 
-from transit.gtfs.static import StaticIndex, download_static, latest_version, load_static_index
+from transit.gtfs.static import (
+    StaticIndex,
+    download_static,
+    latest_version,
+    load_static_index,
+    version_path,
+)
 from transit.schemas import UTC_TIMESTAMP
 
 # A fixed name, because this module's __name__ is "__main__" under `python -m`.
@@ -34,6 +40,14 @@ log = logging.getLogger("transit.logger.poll")
 # Hard rule from CLAUDE.md: never poll faster than this against the real API.
 MIN_REAL_INTERVAL_S = 150
 
+# The key was rejected: retrying cannot help, so these are never retried.
+AUTH_STATUSES = (401, 403)
+# After this many ticks in a row where every feed was rejected, back off for AUTH_FAIL_SLEEP_S.
+AUTH_FAIL_TICKS = 3
+AUTH_FAIL_SLEEP_S = 3600
+# After BUDGET_STOP, resume at this local time (hour, minute) on the next day.
+BUDGET_RESUME_LOCAL = (0, 5)
+
 
 class BudgetExhausted(Exception):
     """The daily request count has reached the safety cap."""
@@ -41,6 +55,10 @@ class BudgetExhausted(Exception):
 
 class FeedError(Exception):
     """All attempts to fetch a feed failed. The message never contains the API key."""
+
+
+class AuthError(FeedError):
+    """The API rejected the key with HTTP 401 or 403. Never retried."""
 
 
 def find_repo_root(start: Path | None = None) -> Path:
@@ -62,15 +80,38 @@ def in_service(now_local: datetime, start_hour: int = 5, end_hour: int = 1) -> b
     return not end_hour <= now_local.hour < start_hour
 
 
+def _seconds_between(now_local: datetime, target: datetime) -> float:
+    """Return the real seconds from now_local to target (same tzinfo), correct across DST."""
+    if now_local.tzinfo is None:
+        return (target - now_local).total_seconds()
+    # Subtracting datetimes that share a tzinfo ignores DST, so compare them in UTC.
+    return (target.astimezone(timezone.utc) - now_local.astimezone(timezone.utc)).total_seconds()
+
+
 def seconds_until_service(now_local: datetime, start_hour: int = 5) -> float:
     """Return the real seconds until the next start_hour:00 local, correct across DST changes."""
     target = now_local.replace(hour=start_hour, minute=0, second=0, microsecond=0, fold=0)
     if target <= now_local:
         target += timedelta(days=1)
-    if now_local.tzinfo is None:
-        return (target - now_local).total_seconds()
-    # Subtracting datetimes that share a tzinfo ignores DST, so compare them in UTC.
-    return (target.astimezone(timezone.utc) - now_local.astimezone(timezone.utc)).total_seconds()
+    return _seconds_between(now_local, target)
+
+
+def seconds_until_next_day(now_local: datetime, hour: int = 0, minute: int = 5) -> float:
+    """Return the real seconds until hour:minute local on the next calendar day."""
+    target = now_local.replace(hour=hour, minute=minute, second=0, microsecond=0, fold=0)
+    return _seconds_between(now_local, target + timedelta(days=1))
+
+
+def notify(message: str, webhook_url: str | None) -> None:
+    """Post message to a Discord webhook if one is set. A failure is logged without the URL."""
+    if not webhook_url:
+        return
+    try:
+        response = requests.post(webhook_url, json={"content": message}, timeout=10)
+        response.raise_for_status()
+    except requests.RequestException as exc:
+        # str(exc) can quote the webhook URL, which is a secret. Keep only the type name.
+        log.warning("Discord post failed (%s)", type(exc).__name__)
 
 
 def check_interval(interval_s: float, dry_run: bool) -> None:
@@ -137,6 +178,7 @@ def request_feed(
     """Fetch a feed in up to 1+retries attempts, counting every attempt against the budget.
 
     Raises BudgetExhausted when the count is at safety_cap, and FeedError if every attempt fails.
+    HTTP 401/403 raise AuthError at once, after counting only that one request.
     In dry-run mode there is no network call and fake bytes are returned.
     """
     error = "no attempts made"
@@ -154,6 +196,8 @@ def request_feed(
             continue
         if response.status_code == 200:
             return response.content
+        if response.status_code in AUTH_STATUSES:
+            raise AuthError(f"HTTP {response.status_code} (key rejected, not retried)")
         error = f"HTTP {response.status_code}"
     raise FeedError(f"{error} after {1 + retries} attempts")
 
@@ -463,7 +507,12 @@ def refresh_static(ctx: ParseContext, cfg: dict, root: Path, now_local: datetime
 
 
 def build_parse_context(cfg: dict, root: Path, now_local: datetime | None = None) -> ParseContext:
-    """Return a ParseContext with today's static GTFS loaded (see refresh_static)."""
+    """Return a ParseContext with the static GTFS loaded.
+
+    If a version folder for today (UTC date, as versions are named) already exists, it is loaded
+    without downloading, so restarts do not re-download. Otherwise refresh_static runs. Either
+    way today's local date counts as checked; the next check is on the next local day.
+    """
     paths = cfg["paths"]
     now_local = now_local or datetime.now(ZoneInfo(cfg["polling"]["timezone"]))
     ctx = ParseContext(
@@ -472,7 +521,16 @@ def build_parse_context(cfg: dict, root: Path, now_local: datetime | None = None
         feed_times=LastFeedTimes(root / paths["feed_state_file"]),
         parsed_dir=root / paths["parsed_dir"],
     )
-    refresh_static(ctx, cfg, root, now_local)
+    saved_today = version_path(
+        root / paths["static_dir"], now_local.astimezone(timezone.utc).date()
+    )
+    if not saved_today.is_file():
+        refresh_static(ctx, cfg, root, now_local)
+        return ctx
+    ctx.static = load_static_index(saved_today)
+    ctx.target_route_ids = resolve_targets(cfg, ctx.static)
+    ctx.static_checked_on = now_local.date()
+    log.info("static GTFS %s already saved today; skipped the startup download", ctx.static.version)
     return ctx
 
 
@@ -483,13 +541,16 @@ def poll_tick(
     counter: Counter,
     dry_run: bool,
     parse_ctx: ParseContext | None = None,
-) -> None:
+) -> dict[str, str]:
     """Poll each feed once and log one line per feed. Only BudgetExhausted propagates.
 
+    Returns each feed's outcome: "ok" (the API answered 200), "auth" (401/403) or "error".
     Parsing is skipped when parse_ctx is None (dry runs have fake bytes and no static GTFS).
     """
     polling, api = cfg["polling"], cfg["api"]
+    outcomes: dict[str, str] = {}
     for feed, url in api["feeds"].items():
+        outcomes[feed] = "error"
         try:
             raw = request_feed(
                 feed,
@@ -501,6 +562,7 @@ def poll_tick(
                 retries=polling["retries"],
                 dry_run=dry_run,
             )
+            outcomes[feed] = "ok"  # a later save or parse error does not undo a good response
             poll_time = datetime.now(timezone.utc)
             path = save_raw(raw, feed, raw_dir, poll_time)  # Log raw, derive later.
             parsed = "parse=skipped"
@@ -514,6 +576,8 @@ def poll_tick(
         except BudgetExhausted:
             raise
         except Exception as exc:
+            if isinstance(exc, AuthError):
+                outcomes[feed] = "auth"
             log.error("%s ERR %s requests_today=%d/%d", feed, exc, counter.count, api["daily_cap"])
         else:
             log.info(
@@ -524,6 +588,7 @@ def poll_tick(
                 counter.count,
                 api["daily_cap"],
             )
+    return outcomes
 
 
 def run_loop(
@@ -536,8 +601,14 @@ def run_loop(
     max_ticks: int | None = None,
     clock: Callable[[], datetime] | None = None,
     parse_ctx: ParseContext | None = None,
+    webhook_url: str | None = None,
 ) -> int:
-    """Poll until max_ticks is reached; return 1 if the budget ran out, otherwise 0."""
+    """Poll until max_ticks is reached (forever if None) and return 0.
+
+    BUDGET_STOP (safety cap reached) sleeps until 00:05 local the next day. AUTH_FAIL (every
+    feed rejected with 401/403 for AUTH_FAIL_TICKS ticks in a row) sleeps AUTH_FAIL_SLEEP_S.
+    Both are posted to the Discord webhook when one is set. Either sleep counts as a tick's wait.
+    """
     polling, paths = cfg["polling"], cfg["paths"]
     tz = ZoneInfo(polling["timezone"])
     clock = clock or (lambda: datetime.now(tz))
@@ -546,6 +617,7 @@ def run_loop(
     raw_dir = root / paths["raw_dir"]
 
     ticks = 0
+    auth_streak = 0
     while max_ticks is None or ticks < max_ticks:
         now_local = clock()
         start_hour = polling["service_start_hour"]
@@ -561,16 +633,36 @@ def run_loop(
                 refresh_static(parse_ctx, cfg, root, now_local)
             except Exception as exc:
                 log.error("static GTFS refresh failed: %s", exc)
+        wait_s = None
         try:
-            poll_tick(cfg, raw_dir, api_key, counter, dry_run, parse_ctx)
+            outcomes = poll_tick(cfg, raw_dir, api_key, counter, dry_run, parse_ctx)
         except BudgetExhausted as exc:
-            log.error("BUDGET_STOP %s", exc)
-            return 1
+            hour, minute = BUDGET_RESUME_LOCAL
+            wait_s = seconds_until_next_day(clock(), hour, minute)
+            message = (
+                f"BUDGET_STOP {exc}; sleeping {wait_s:.0f} s until {hour:02d}:{minute:02d} local"
+            )
+            log.error(message)
+            notify(message, webhook_url)
         except Exception as exc:
             log.error("tick failed: %s", exc)
+        else:
+            rejected = bool(outcomes) and all(o == "auth" for o in outcomes.values())
+            auth_streak = auth_streak + 1 if rejected else 0
+            if auth_streak >= AUTH_FAIL_TICKS:
+                wait_s = AUTH_FAIL_SLEEP_S
+                message = (
+                    f"AUTH_FAIL every feed got HTTP 401/403 for {auth_streak} ticks in a row; "
+                    f"check TRANSLINK_API_KEY. Sleeping {wait_s // 60} min before trying again"
+                )
+                log.error(message)
+                notify(message, webhook_url)
+                auth_streak = 0
         ticks += 1
         if max_ticks is None or ticks < max_ticks:
-            time.sleep(max(0.0, interval_s - (time.monotonic() - started)))
+            if wait_s is None:
+                wait_s = max(0.0, interval_s - (time.monotonic() - started))
+            time.sleep(wait_s)
     return 0
 
 
@@ -626,6 +718,7 @@ def main(argv: list[str] | None = None) -> int:
         interval_s=interval_s,
         max_ticks=args.max_ticks,
         parse_ctx=parse_ctx,
+        webhook_url=os.environ.get("DISCORD_WEBHOOK_URL") or None,
     )
 
 

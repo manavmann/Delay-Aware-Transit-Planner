@@ -24,6 +24,22 @@ api:
 static:
   url: https://gtfs-static.translink.ca/gtfs/google_transit.zip # no API key, not counted
 
+planner:
+  # SkyTrain routes have no route_short_name in the static GTFS, so match route_long_name.
+  rail_routes: ["Expo Line", "Millennium Line"]
+  # Parent station names (stops.txt, location_type 1). Only these stations' platforms are kept.
+  rail_stations:
+    - Lougheed Town Centre Station
+    - Production Way-University Station
+    - Metrotown Station
+    - Surrey Central Station
+    - Columbia Station # Expo Line branch transfer point
+  max_walk_m: 400
+  walk_speed_mps: 1.2
+  transfer_buffer_s: 60
+  timezone: America/Vancouver
+  cache_dir: data/cache/planner
+
 paths:
   raw_dir: data/raw
   parsed_dir: data/parsed

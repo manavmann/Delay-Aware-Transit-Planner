@@ -217,12 +217,138 @@ def test_run_loop_sleeps_through_blackout(tmp_path, monkeypatch):
     assert calls == [at(5)] * len(CFG["api"]["feeds"])
 
 
-def test_run_loop_budget_stop_exits_1(tmp_path, caplog):
-    """Hitting the safety cap logs BUDGET_STOP and returns exit code 1."""
+VANCOUVER = ZoneInfo("America/Vancouver")
+WEBHOOK = "https://discord.test/api/webhooks/1/secret-token"
+
+
+class FakeClock:
+    """A Vancouver clock that only moves when the patched time.sleep is called."""
+
+    def __init__(self, start):
+        """Start at the given aware datetime and record every sleep."""
+        self.now = start
+        self.sleeps = []
+
+    def __call__(self):
+        """Return the current fake time."""
+        return self.now
+
+    def sleep(self, seconds):
+        """Record the sleep and move the clock forward by it."""
+        self.sleeps.append(seconds)
+        self.now += timedelta(seconds=seconds)
+
+
+@pytest.fixture
+def posts(monkeypatch):
+    """Capture Discord posts made through requests.post."""
+    sent = []
+
+    class Ok:
+        def raise_for_status(self):
+            """A 2xx response."""
+
+    monkeypatch.setattr(poll.requests, "post", lambda url, **kw: sent.append(kw["json"]) or Ok())
+    return sent
+
+
+def serve_statuses(monkeypatch, statuses):
+    """Make requests.get return these status codes in order, one per call; return the call log."""
+    calls = []
+    codes = iter(statuses)
+
+    def fake_get(*args, **kwargs):
+        calls.append(1)
+        return FakeResponse(next(codes), b"feed")
+
+    monkeypatch.setattr(poll.requests, "get", fake_get)
+    return calls
+
+
+@pytest.mark.parametrize("status", [401, 403])
+def test_auth_rejection_is_not_retried(counter, monkeypatch, status):
+    """401 and 403 raise AuthError after exactly one counted request."""
+    calls = serve_statuses(monkeypatch, [status] * 3)
+    with pytest.raises(poll.AuthError, match=f"HTTP {status}"):
+        fetch(counter, retries=2)
+    assert (len(calls), counter.count) == (1, 1)
+
+
+def test_auth_fail_after_three_ticks_sleeps_an_hour(tmp_path, monkeypatch, posts, caplog):
+    """Three all-403 ticks log AUTH_FAIL once, post to Discord, then sleep 60 minutes."""
+    clock = FakeClock(datetime(2026, 11, 5, 12, tzinfo=VANCOUVER))
+    monkeypatch.setattr(poll.time, "sleep", clock.sleep)
+    calls = serve_statuses(monkeypatch, [403] * 8)
+    with caplog.at_level(logging.INFO, logger="transit.logger.poll"):
+        code = poll.run_loop(CFG, tmp_path, SECRET, max_ticks=4, clock=clock, webhook_url=WEBHOOK)
+    assert code == 0
+    assert len(calls) == 8  # 4 ticks x 2 feeds, no retries
+    assert clock.sleeps[2] == poll.AUTH_FAIL_SLEEP_S
+    assert all(s <= 150 for s in clock.sleeps[:2])
+    assert caplog.text.count("AUTH_FAIL") == 1
+    assert len(posts) == 1 and posts[0]["content"].startswith("AUTH_FAIL")
+    assert SECRET not in caplog.text and "secret-token" not in caplog.text
+
+
+def test_any_success_resets_the_auth_streak(tmp_path, monkeypatch, posts, caplog):
+    """A 200 in the third tick breaks the streak, so five ticks never reach AUTH_FAIL."""
+    clock = FakeClock(datetime(2026, 11, 5, 12, tzinfo=VANCOUVER))
+    monkeypatch.setattr(poll.time, "sleep", clock.sleep)
+    serve_statuses(monkeypatch, [403, 403, 403, 403, 200, 403, 403, 403, 403, 403])
+    with caplog.at_level(logging.INFO, logger="transit.logger.poll"):
+        poll.run_loop(CFG, tmp_path, SECRET, max_ticks=5, clock=clock, webhook_url=WEBHOOK)
+    assert "AUTH_FAIL" not in caplog.text
+    assert poll.AUTH_FAIL_SLEEP_S not in clock.sleeps
+    assert posts == []
+
+
+def test_seconds_until_next_day():
+    """BUDGET_STOP waits until 00:05 on the next calendar day."""
+    assert poll.seconds_until_next_day(datetime(2026, 11, 5, 23, 0, tzinfo=VANCOUVER)) == 3900
+    assert poll.seconds_until_next_day(datetime(2026, 11, 5, 12, 0, tzinfo=VANCOUVER)) == 43500
+
+
+def test_budget_stop_sleeps_until_0005_and_continues(tmp_path, monkeypatch, posts, caplog):
+    """At the cap the loop sleeps to 00:05 next day, then polls again with a fresh count."""
+    cfg = {**CFG, "api": {**CFG["api"], "safety_cap": 2}}
+    clock = FakeClock(datetime(2026, 11, 5, 23, 0, tzinfo=VANCOUVER))
+    monkeypatch.setattr(poll.time, "sleep", clock.sleep)
+    calls = []
+    monkeypatch.setattr(
+        poll.requests, "get", lambda *a, **k: calls.append(clock()) or FakeResponse(200, b"feed")
+    )
+    with caplog.at_level(logging.INFO, logger="transit.logger.poll"):
+        code = poll.run_loop(cfg, tmp_path, SECRET, max_ticks=3, clock=clock, webhook_url=WEBHOOK)
+    assert code == 0
+    assert "BUDGET_STOP" in caplog.text
+    assert posts[0]["content"].startswith("BUDGET_STOP")
+    budget_wait = clock.sleeps[1]
+    assert budget_wait == pytest.approx(3600 + 5 * 60 - clock.sleeps[0])  # 23:02:30 -> 00:05
+    assert [c.date().day for c in calls] == [5, 5, 6, 6]
+    resumed = calls[2] - datetime(2026, 11, 6, 0, 5, tzinfo=VANCOUVER)
+    assert abs(resumed.total_seconds()) < 1
+
+
+def test_dry_run_budget_stop_does_not_exit(tmp_path, caplog):
+    """With max_ticks set, a BUDGET_STOP tick still counts and the loop returns 0."""
     cfg = {**CFG, "api": {**CFG["api"], "safety_cap": 0}}
     with caplog.at_level(logging.INFO, logger="transit.logger.poll"):
-        assert poll.run_loop(cfg, tmp_path, None, dry_run=True, max_ticks=1) == 1
+        assert poll.run_loop(cfg, tmp_path, None, dry_run=True, max_ticks=1) == 0
     assert "BUDGET_STOP" in caplog.text
+
+
+def test_notify_failure_does_not_log_the_webhook(monkeypatch, caplog):
+    """A failed Discord post logs only the error type; no webhook means no post at all."""
+
+    def boom(url, **kwargs):
+        raise requests.ConnectionError(f"cannot reach {url}")
+
+    monkeypatch.setattr(poll.requests, "post", boom)
+    with caplog.at_level(logging.WARNING, logger="transit.logger.poll"):
+        poll.notify("hello", WEBHOOK)
+        poll.notify("hello", None)
+    assert "Discord post failed (ConnectionError)" in caplog.text
+    assert "secret-token" not in caplog.text
 
 
 def test_run_loop_logs_errors_and_continues(tmp_path, monkeypatch, caplog):
