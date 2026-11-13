@@ -10,3 +10,13 @@ final:
   train: { start: 2026-10-11, end: 2026-11-07 }
   calibration: { start: 2026-11-08, end: 2026-11-14 }
   held_out_test: { start: 2026-11-15, end: 2026-11-21 }
+
+# PIPELINE TEST ONLY. This split checks that features and the baseline run end to end on the
+# first data we have. Never report its numbers and never tune anything on it. Its dates are not
+# fixed: they are worked out at run time from the files in <data root>/labels/.
+#   train: the earliest service date that has a labels file
+#   test:  the calendar day after it (must also have a labels file)
+smoke:
+  pipeline_test_only: true
+  train: first_labelled_day
+  test: day_after_train
