@@ -14,9 +14,10 @@ import gzip
 import json
 import logging
 import os
+import re
 import sys
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -161,7 +162,8 @@ def notify(message: str, webhook_url: str | None) -> None:
     if not webhook_url:
         return
     try:
-        response = requests.post(webhook_url, json={"content": message}, timeout=10)
+        content = mask_secrets(message, _env_secrets())
+        response = requests.post(webhook_url, json={"content": content}, timeout=10)
         response.raise_for_status()
     except requests.RequestException as exc:
         # str(exc) can quote the webhook URL, which is a secret. Keep only the type name.
@@ -792,8 +794,87 @@ def run_loop(
     return 0
 
 
+SECRET_ENV_VARS = ("TRANSLINK_API_KEY", "TRANSITLAND_API_KEY", "DISCORD_WEBHOOK_URL")
+MASK = "***"
+_APIKEY_PARAM = re.compile(r"(apikey=)[^&\s\"'#]+", re.IGNORECASE)
+_DISCORD_WEBHOOK = re.compile(
+    r"https?://(?:[\w-]+\.)*discord(?:app)?\.com/api/webhooks/[^\s\"'<>]+", re.IGNORECASE
+)
+
+
+def mask_secrets(text: str, secrets: Iterable[str | None] = ()) -> str:
+    """Replace secret values, apikey=... query values and Discord webhook URLs with ***."""
+    for value in sorted({s for s in secrets if s}, key=len, reverse=True):
+        text = text.replace(value, MASK)
+    text = _DISCORD_WEBHOOK.sub(MASK, text)
+    return _APIKEY_PARAM.sub(r"\g<1>" + MASK, text)
+
+
+def _env_secrets() -> list[str | None]:
+    """Return the current values of SECRET_ENV_VARS (None when unset)."""
+    return [os.environ.get(name) for name in SECRET_ENV_VARS]
+
+
+class SecretFilter(logging.Filter):
+    """Mask secrets in every record a handler writes, including any exception traceback.
+
+    The values of SECRET_ENV_VARS are read from the environment at log time, so keys loaded from
+    .env after the handlers were set up are masked too.
+    """
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        """Rewrite the record's message (and traceback text) with secrets masked; keep it."""
+        secrets = _env_secrets()
+        try:
+            message = record.getMessage()
+        except Exception:  # bad %-format: keep the text, masked, instead of raising
+            message = f"{record.msg} {record.args!r}"
+            record.msg, record.args = message, None
+        masked = mask_secrets(message, secrets)
+        if masked != message:
+            record.msg, record.args = masked, None
+        if record.exc_info and not record.exc_text:
+            record.exc_text = logging.Formatter().formatException(record.exc_info)
+        if record.exc_text:
+            record.exc_text = mask_secrets(record.exc_text, secrets)
+        if record.stack_info:
+            record.stack_info = mask_secrets(record.stack_info, secrets)
+        return True
+
+
+def install_secret_masking() -> None:
+    """Mask secrets on the root logger and in every log record created from now on.
+
+    A filter on a logger only sees records logged on that exact logger, not ones that propagate
+    up from child loggers such as "urllib3.connectionpool". So the same filter also runs in the
+    log record factory, which every logger in the process uses. Safe to call more than once.
+    """
+    root = logging.getLogger()
+    if not any(isinstance(f, SecretFilter) for f in root.filters):
+        root.addFilter(SecretFilter())
+    current = logging.getLogRecordFactory()
+    if getattr(current, "masks_secrets", False):
+        return
+    secret_filter = SecretFilter()
+
+    def factory(*args, **kwargs) -> logging.LogRecord:
+        """Create the record as before, then mask secrets in it."""
+        record = current(*args, **kwargs)
+        secret_filter.filter(record)
+        return record
+
+    factory.masks_secrets = True
+    logging.setLogRecordFactory(factory)
+
+
 def setup_logging(log_file: Path) -> None:
-    """Send this module's INFO logs, with UTC timestamps, to both log_file and stdout."""
+    """Send this module's INFO logs, with UTC timestamps, to both log_file and stdout.
+
+    Every handler gets a SecretFilter, so API keys and webhook URLs never reach the log. The root
+    logger gets one too, and so does every new log record (see install_secret_masking), so the
+    HTTP library's request lines are masked if debug logging is ever turned on.
+    """
+    install_secret_masking()
     log_file.parent.mkdir(parents=True, exist_ok=True)
     formatter = logging.Formatter("%(asctime)sZ %(levelname)s %(message)s", "%Y-%m-%dT%H:%M:%S")
     formatter.converter = time.gmtime
@@ -803,6 +884,7 @@ def setup_logging(log_file: Path) -> None:
         logging.StreamHandler(sys.stdout),
     ):
         handler.setFormatter(formatter)
+        handler.addFilter(SecretFilter())
         log.addHandler(handler)
 
 

@@ -26,7 +26,7 @@ def log_line(when, feed="trip_updates", status="OK"):
     return f"{stamp} INFO {feed} {status} {feed}_x.pb.gz requests_today=1/1000"
 
 
-def run_check(tmp_path, now_local, lines=None, env_text=None):
+def run_check(tmp_path, now_local, lines=None, env_text=None, path="/usr/bin:/bin"):
     """Copy the script into a fake repo under tmp_path, run it at now_local, return the result."""
     (tmp_path / "deploy").mkdir(exist_ok=True)
     script = tmp_path / "deploy" / "health_check.sh"
@@ -39,7 +39,7 @@ def run_check(tmp_path, now_local, lines=None, env_text=None):
     now = str(int(now_local.timestamp()))
     return subprocess.run(
         ["bash", str(script)],
-        env={"PATH": "/usr/bin:/bin", "HEALTH_CHECK_NOW": now},
+        env={"PATH": path, "HEALTH_CHECK_NOW": now},
         capture_output=True,
         text=True,
         timeout=30,
@@ -95,3 +95,26 @@ def test_webhook_failure_does_not_print_url(tmp_path):
     assert result.returncode == 1
     assert "could not post the warning to Discord" in result.stdout
     assert "secret-token" not in result.stdout + result.stderr
+
+
+def test_webhook_url_goes_to_curl_on_stdin_not_argv(tmp_path):
+    """curl gets the URL as config on stdin (-K -), so it never shows in ps."""
+    url = "https://discord.com/api/webhooks/123/secret-token"
+    bin_dir = tmp_path / "fakebin"
+    bin_dir.mkdir()
+    fake_curl = bin_dir / "curl"
+    fake_curl.write_text(
+        f'#!/bin/bash\nprintf "%s\n" "$@" > "{tmp_path}/curl_args"\ncat > "{tmp_path}/curl_stdin"\n'
+    )
+    fake_curl.chmod(0o755)
+    result = run_check(
+        tmp_path,
+        EVENING,
+        [],
+        env_text=f"DISCORD_WEBHOOK_URL={url}\n",
+        path=f"{bin_dir}:/usr/bin:/bin",
+    )
+    assert result.returncode == 1
+    args = (tmp_path / "curl_args").read_text()
+    assert "secret-token" not in args and "-K" in args.split("\n")
+    assert (tmp_path / "curl_stdin").read_text() == f'url = "{url}"\n'

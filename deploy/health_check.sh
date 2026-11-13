@@ -63,9 +63,10 @@ if [[ -f "$ENV_FILE" ]]; then
 fi
 if [[ -n "$webhook" ]]; then
   # The message has no quotes or backslashes (the timestamp matched the regex above), so it can
-  # go into the JSON as is.
-  if ! curl -fsS -m 15 -o /dev/null -H "Content-Type: application/json" \
-    -d "{\"content\": \"$message\"}" "$webhook" 2>/dev/null; then
+  # go into the JSON as is. The URL reaches curl as config on stdin (-K -), never as an argument,
+  # so it does not show in ps; printf is a bash builtin, so it starts no process either.
+  if ! printf 'url = "%s"\n' "$webhook" | curl -fsS -m 15 -o /dev/null -K - \
+    -H "Content-Type: application/json" -d "{\"content\": \"$message\"}" 2>/dev/null; then
     echo "could not post the warning to Discord (webhook URL not shown)"
   fi
 fi

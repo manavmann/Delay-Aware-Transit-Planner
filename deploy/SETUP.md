@@ -154,8 +154,8 @@ Optional webhook test:
 
 ```bash
 cd ~/Delay-Aware-Transit-Planner
-curl -H "Content-Type: application/json" -d '{"content": "test from transit server"}' \
-  "$(grep '^DISCORD_WEBHOOK_URL=' .env | cut -d= -f2-)"
+grep '^DISCORD_WEBHOOK_URL=' .env | cut -d= -f2- | tr -d "\"'\r" | sed 's/.*/url = "&"/' \
+  | curl -K - -H "Content-Type: application/json" -d '{"content": "test from transit server"}'
 ```
 
 ## 9. Time zone

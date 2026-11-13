@@ -4,8 +4,9 @@
 #   __SERVER_USER__  the Linux user that owns the repo, e.g. ubuntu
 #   __REPO_DIR__     absolute path of the cloned repo, e.g. /home/ubuntu/Delay-Aware-Transit-Planner
 #
-# The logger reads TRANSLINK_API_KEY from __REPO_DIR__/.env and handles the 01:00-04:59
-# blackout itself, so this unit simply keeps it running.
+# The logger reads TRANSITLAND_API_KEY (TRANSLINK_API_KEY only if configs/routes.yaml has
+# source: translink) from __REPO_DIR__/.env and handles the 01:00-04:59 blackout itself, so this
+# unit simply keeps it running.
 
 [Unit]
 Description=TransLink GTFS-Realtime logger (CMPT 310 Group 6)
