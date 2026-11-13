@@ -60,4 +60,4 @@ Only one logger may use a given API key at a time; two would exceed the 1,000 re
 
 ## Attribution
 
-Some of the data used in this product or service is provided by permission of TransLink
+Some of the data used in this product or service is provided by permission of TransLink. TransLink assumes no responsibility for the accuracy or currency of the Data used in this product or service.

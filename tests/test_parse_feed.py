@@ -14,7 +14,8 @@ from google.transit import gtfs_realtime_pb2 as rt
 from transit.gtfs.static import StaticIndex
 from transit.logger import poll
 
-CFG = poll.load_config(poll.find_repo_root())
+# These tests cover the TransLink source, whatever configs/routes.yaml sets as the default.
+CFG = {**poll.load_config(poll.find_repo_root()), "source": "translink"}
 VANCOUVER = ZoneInfo("America/Vancouver")
 POLL_TIME = datetime(2026, 11, 5, 20, 0, tzinfo=timezone.utc)
 FEED_TS = int(POLL_TIME.timestamp()) - 30

@@ -15,7 +15,8 @@ spec = importlib.util.spec_from_file_location("live_check", SCRIPT)
 live_check = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(live_check)
 
-CFG = poll.load_config(poll.find_repo_root())
+# These tests cover the TransLink source, whatever configs/routes.yaml sets as the default.
+CFG = {**poll.load_config(poll.find_repo_root()), "source": "translink"}
 SECRET = "not-a-real-key-123"
 
 
