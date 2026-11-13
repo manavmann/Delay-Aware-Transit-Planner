@@ -17,6 +17,9 @@ ARRIVALS_SCHEMA = pa.schema(
         ("delay_s", pa.int32()),
         ("label_source", pa.string()),
         ("label_age_s", pa.int32()),
+        ("vp_arrival_utc", UTC_TIMESTAMP),
+        ("time_source", pa.string()),
+        ("source", pa.string()),
     ]
 )
 

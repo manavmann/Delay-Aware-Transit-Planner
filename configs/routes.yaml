@@ -67,6 +67,7 @@ paths:
   raw_dir: data/raw
   parsed_dir: data/parsed
   static_dir: data/static
+  labels_dir: data/labels
   counter_file: logs/request_count.json
   feed_state_file: logs/last_feed_time.json
   log_file: logs/logger.log

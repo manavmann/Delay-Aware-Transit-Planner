@@ -1,0 +1,397 @@
+"""Tests for label reconstruction and scripts/build_labels.py. Hand-built polls in tmp_path only."""
+
+import importlib.util
+import shutil
+import zipfile
+from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+import numpy as np
+import pandas as pd
+import pyarrow as pa
+import pyarrow.parquet as pq
+import pytest
+
+from transit.labels import reconstruct as rc
+from transit.logger.poll import TRIP_UPDATE_SCHEMA, VEHICLE_POSITION_SCHEMA, write_part
+from transit.schemas import ARRIVALS_SCHEMA
+
+REPO = Path(__file__).resolve().parents[1]
+spec = importlib.util.spec_from_file_location("build_labels", REPO / "scripts" / "build_labels.py")
+build_labels = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(build_labels)
+
+VANCOUVER = ZoneInfo("America/Vancouver")
+DAY = date(2026, 11, 5)
+START = "20261105"
+
+# T1 has non-consecutive stop_sequence values (1, 3, 7). T2 runs past midnight (24:50:00).
+SCHEDULE = pd.DataFrame(
+    {
+        "trip_id": ["T1", "T1", "T1", "T2", "T2"],
+        "stop_sequence": [1, 3, 7, 1, 2],
+        "stop_id": ["S1", "S3", "S7", "N1", "N2"],
+        "arrival_s": [8 * 3600, 8 * 3600 + 300, 8 * 3600 + 600, 24 * 3600 + 3000, 24 * 3600 + 3300],
+        "route_id": ["R1", "R1", "R1", "R2", "R2"],
+    }
+)
+
+
+def local(hours: int, minutes: int, seconds: int = 0) -> datetime:
+    """Return a time on the service date, counted from local midnight (hours may exceed 24)."""
+    midnight = datetime(DAY.year, DAY.month, DAY.day, tzinfo=VANCOUVER)
+    return (midnight + timedelta(hours=hours, minutes=minutes, seconds=seconds)).astimezone(
+        timezone.utc
+    )
+
+
+def tu(poll, trip, seq, pred, rel="SCHEDULED", start=START, time_source="arrival"):
+    """Return one parsed trip_updates row."""
+    return {
+        "poll_time_utc": poll,
+        "feed_time_utc": poll,
+        "trip_id": trip,
+        "route_id": "R1",
+        "start_date": start,
+        "stop_id": None,
+        "stop_sequence": seq,
+        "predicted_arrival_utc": pred,
+        "delay_s": None,
+        "time_source": time_source if pred is not None else None,
+        "schedule_relationship": rel,
+    }
+
+
+def filler(poll):
+    """Return a row from another day's trip, so the poll exists without the trips under test."""
+    return tu(poll, "OTHER", 1, poll, start="20261104")
+
+
+def vp(poll, trip, seq, status, timestamp=None):
+    """Return one parsed vehicle_positions row."""
+    return {
+        "poll_time_utc": poll,
+        "vehicle_id": "B1",
+        "trip_id": trip,
+        "route_id": "R1",
+        "latitude": 49.2,
+        "longitude": -122.9,
+        "current_stop_sequence": seq,
+        "current_status": status,
+        "timestamp_utc": timestamp,
+    }
+
+
+def run(tu_rows, vp_rows=(), sources=None):
+    """Reconstruct DAY from row lists; return (rows as dicts keyed by (trip, seq), report)."""
+    table, report = rc.reconstruct(
+        pa.Table.from_pylist(list(tu_rows), schema=TRIP_UPDATE_SCHEMA),
+        pa.Table.from_pylist(list(vp_rows), schema=VEHICLE_POSITION_SCHEMA),
+        SCHEDULE,
+        DAY,
+        sources,
+    )
+    assert table.schema.equals(ARRIVALS_SCHEMA)
+    rows = {(r["trip_id"], r["stop_sequence"]): r for r in table.to_pylist()}
+    return rows, report
+
+
+def t1_run():
+    """Return T1 polls every 150 s from 07:55 to 08:12:30; each stop drops out after arriving."""
+    rows = []
+    for k in range(8):
+        poll = local(7, 55) + timedelta(seconds=150 * k)
+        rows.append(filler(poll))
+        if poll < local(8, 2, 30):
+            rows.append(tu(poll, "T1", 1, local(8, 1)))
+        if poll < local(8, 7, 30):
+            rows.append(tu(poll, "T1", 3, local(8, 6, 40)))
+        if poll < local(8, 12, 30):
+            rows.append(tu(poll, "T1", 7, local(8, 12, 30)))
+    return rows
+
+
+def test_normal_arrival_uses_last_prediction_before_the_stop_drops_out():
+    """Observed = last upcoming prediction; age, delay, scheduled time and static fields set."""
+    rows, report = run(t1_run())
+    first = rows[("T1", 1)]
+    assert first["observed_arrival_utc"] == local(8, 1)
+    assert first["scheduled_arrival_utc"] == local(8, 0)
+    assert first["delay_s"] == 60
+    assert first["label_age_s"] == 60  # last listed at the 08:00:00 poll
+    assert first["label_source"] == "trip_update" and first["time_source"] == "arrival"
+    assert (first["stop_id"], first["route_id"], first["service_date"]) == ("S1", "R1", DAY)
+    assert report.reconstructed == 3 and report.final == 3
+
+
+def test_stop_dropping_out_mid_trip_resolves_it():
+    """A stop missing from a later poll while the trip is still listed is labelled."""
+    rows, _ = run(t1_run())
+    assert rows[("T1", 3)]["observed_arrival_utc"] == local(8, 6, 40)
+    assert rows[("T1", 3)]["label_age_s"] == local(8, 6, 40).timestamp() - local(8, 5).timestamp()
+
+
+def test_non_consecutive_stop_sequence_matches_stop_times():
+    """Sequences 1, 3, 7 get their own scheduled times; one not in stop_times is dropped."""
+    extra = [tu(local(7, 55), "T1", 2, local(8, 3))]
+    rows, report = run(t1_run() + extra)
+    assert rows[("T1", 3)]["scheduled_arrival_utc"] == local(8, 5)
+    assert rows[("T1", 7)]["scheduled_arrival_utc"] == local(8, 10)
+    assert rows[("T1", 7)]["stop_id"] == "S7"
+    assert ("T1", 2) not in rows and report.removed["unknown_stop_sequence"] == 1
+
+
+def test_trip_ending_with_no_later_poll_is_unresolved():
+    """When polling stops while a stop is still upcoming, that stop is dropped and counted."""
+    polls = [r for r in t1_run() if r["poll_time_utc"] <= local(8, 10)]
+    rows, report = run(polls)
+    assert ("T1", 7) not in rows and report.removed["unresolved"] == 1
+    assert {("T1", 1), ("T1", 3)} <= rows.keys()
+
+
+def test_vehicle_position_past_the_stop_resolves_the_last_stop():
+    """With no later trip_updates poll, a vehicle past the stop still resolves it."""
+    polls = [r for r in t1_run() if r["poll_time_utc"] <= local(8, 10)]
+    rows, report = run(polls, [vp(local(8, 10), "T1", 7, "STOPPED_AT", local(8, 9, 50))])
+    assert rows[("T1", 7)]["label_source"] == "trip_update"
+    assert rows[("T1", 7)]["vp_arrival_utc"] == local(8, 9, 50)
+    assert report.removed["unresolved"] == 0
+
+
+def test_gtfs_time_past_24_lands_on_next_calendar_day():
+    """24:50:00 on Nov 5 is 00:50 Nov 6 local; service_date stays Nov 5; source from Nov 6 UTC."""
+    rows_in = []
+    for k in range(4):
+        poll = local(24, 45) + timedelta(seconds=150 * k)
+        rows_in.append(filler(poll))
+        if poll < local(24, 50):
+            rows_in.append(tu(poll, "T2", 1, local(24, 51)))
+    nov6 = date(2026, 11, 6)
+    rows, _ = run(rows_in, sources={DAY: "translink", nov6: "transitland"})
+    row = rows[("T2", 1)]
+    assert row["scheduled_arrival_utc"] == datetime(2026, 11, 6, 7, 50, tzinfo=timezone.utc)
+    assert row["delay_s"] == 60 and row["service_date"] == DAY
+    assert row["source"] == "transitland"
+
+
+def test_service_day_start_is_local_midnight_in_utc():
+    """GTFS time zero for Nov 5 is 07:00 UTC (B.C. on UTC-7)."""
+    start = rc.service_day_start_ms(DAY)
+    assert start == int(datetime(2026, 11, 5, 7, tzinfo=timezone.utc).timestamp() * 1000)
+
+
+def test_cancelled_and_skipped_stops_are_dropped():
+    """A SKIPPED stop and every stop of a CANCELED trip are removed and counted."""
+    rows_in = t1_run()
+    for r in rows_in:
+        if r["trip_id"] == "T1" and r["stop_sequence"] == 3:
+            r["schedule_relationship"] = "SKIPPED"
+    cancelled = [tu(local(24, 40), "T2", s, local(24, 51), rel="CANCELED") for s in (1, 2)]
+    later = [filler(local(24, 42, 30))]
+    rows, report = run(rows_in + cancelled + later)
+    assert ("T1", 3) not in rows and ("T2", 1) not in rows
+    assert report.removed["canceled_or_skipped"] == 3
+
+
+def test_polling_gap_while_active_drops_the_whole_trip():
+    """A gap over 10 minutes between polls while the trip is listed removes all its stops."""
+    rows_in = [r for r in t1_run() if r["poll_time_utc"] != local(8, 5)]  # still 150 s apart
+    gap = [r for r in t1_run() if not local(8, 0) < r["poll_time_utc"] < local(8, 12, 30)]
+    _, report_ok = run(rows_in)
+    _, report_gap = run(gap)  # 08:00:00 -> 08:12:30 is 12.5 min
+    assert report_ok.removed["polling_gap"] == 0
+    assert report_gap.removed["polling_gap"] == 3 and report_gap.final == 0
+
+
+def test_blackout_counts_as_a_polling_gap():
+    """A trip still listed at the last poll before 01:00 and gone at 05:00 is dropped."""
+    rows_in = [
+        filler(local(24, 47, 30)),
+        tu(local(24, 47, 30), "T2", 2, local(24, 50)),
+        filler(local(29, 0)),
+    ]
+    rows, report = run(rows_in)
+    assert not rows and report.removed["polling_gap"] == 1
+
+
+def test_outlier_delays_are_dropped():
+    """Delays below -600 s or above +3600 s are removed and counted."""
+    rows_in = t1_run()
+    for r in rows_in:
+        if r["trip_id"] == "T1" and r["stop_sequence"] == 1:
+            r["predicted_arrival_utc"] = local(9, 1)  # +61 min
+        if r["trip_id"] == "T1" and r["stop_sequence"] == 3:
+            r["predicted_arrival_utc"] = local(7, 54)  # -11 min
+    rows, report = run(rows_in)
+    assert report.removed["delay_outlier"] == 2 and list(rows) == [("T1", 7)]
+
+
+def test_unknown_trip_is_dropped_and_counted():
+    """A trip_id missing from the static schedule is removed by unknown_trip."""
+    rows_in = t1_run() + [tu(local(7, 55), "GHOST", 1, local(8, 0))]
+    rows, report = run(rows_in)
+    assert report.removed["unknown_trip"] == 1 and all(k[0] != "GHOST" for k in rows)
+
+
+def test_vehicle_position_fallback_when_no_prediction():
+    """With no predicted time, a vehicle STOPPED_AT the stop gives the label."""
+    rows_in = t1_run()
+    for r in rows_in:
+        if r["trip_id"] == "T1" and r["stop_sequence"] == 3:
+            r["predicted_arrival_utc"], r["time_source"] = None, None
+    positions = [
+        vp(local(8, 2, 30), "T1", 3, "IN_TRANSIT_TO", local(8, 2, 20)),
+        vp(local(8, 5), "T1", 3, "STOPPED_AT", local(8, 4, 50)),
+    ]
+    rows, _ = run(rows_in, positions)
+    row = rows[("T1", 3)]
+    assert row["label_source"] == "vehicle_position" and row["time_source"] is None
+    assert row["observed_arrival_utc"] == local(8, 4, 50)
+    assert row["label_age_s"] == -10 and row["delay_s"] == -10
+
+
+def test_no_prediction_and_no_vehicle_position_is_unresolved():
+    """Without a predicted time or a clear STOPPED_AT position, the stop is unresolved."""
+    rows_in = t1_run()
+    for r in rows_in:
+        if r["trip_id"] == "T1" and r["stop_sequence"] == 3:
+            r["predicted_arrival_utc"], r["time_source"] = None, None
+    rows, report = run(rows_in, [vp(local(8, 7, 30), "T1", 7, "IN_TRANSIT_TO")])
+    assert ("T1", 3) not in rows and report.removed["unresolved"] == 1
+
+
+def test_cross_check_reports_vehicle_position_differences():
+    """vp_arrival_utc is the first position at or past the stop; diffs feed the report."""
+    positions = [
+        vp(local(8, 0), "T1", 1, "INCOMING_AT", local(7, 59, 50)),
+        vp(local(8, 2, 30), "T1", 3, "IN_TRANSIT_TO", local(8, 1, 30)),  # past stop 1
+        vp(local(8, 7, 30), "T1", 7, "IN_TRANSIT_TO", local(8, 7, 20)),  # past stop 3
+    ]
+    rows, report = run(t1_run(), positions)
+    assert rows[("T1", 1)]["vp_arrival_utc"] == local(8, 1, 30)
+    assert rows[("T1", 3)]["vp_arrival_utc"] == local(8, 7, 20)
+    assert rows[("T1", 7)]["vp_arrival_utc"] is None
+    assert sorted(report.vp_abs_diff_s) == [30.0, 40.0]
+    assert rc.cross_check_stats(report.vp_abs_diff_s) == (2, 35.0, 39.0)
+
+
+def test_cross_check_stats_empty():
+    """No pairs gives n=0 and no statistics."""
+    assert rc.cross_check_stats(np.empty(0)) == (0, None, None)
+
+
+def test_vehicle_positions_from_another_service_date_are_ignored():
+    """The same trip_id a day later is outside the trip's window and is not used."""
+    tomorrow = local(8, 2, 30) + timedelta(days=1)
+    rows, _ = run(t1_run(), [vp(tomorrow, "T1", 7, "STOPPED_AT")])
+    assert all(r["vp_arrival_utc"] is None for r in rows.values())
+
+
+def test_empty_input_gives_empty_table():
+    """No trip_updates for the date gives an empty arrivals table and zero counts."""
+    rows, report = run([filler(local(8, 0))])
+    assert rows == {} and report.reconstructed == 0
+
+
+def gtfs_zip(path: Path) -> Path:
+    """Write a tiny GTFS zip (stop_times with a blank arrival_time and a 25:10 time)."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr(
+            "stop_times.txt",
+            "trip_id,arrival_time,departure_time,stop_id,stop_sequence\n"
+            "T1,08:00:00,08:00:00,S1,1\n"
+            "T1,,08:05:00,S3,3\n"
+            "T1,08:10:00,08:10:00,S7,7\n"
+            "T2,25:10:00,25:10:00,N1,1\n",
+        )
+        archive.writestr("trips.txt", "route_id,service_id,trip_id\nR1,1,T1\nR2,1,T2\n")
+    return path
+
+
+def test_load_schedule_parses_times_and_falls_back_to_departure(tmp_path):
+    """Blank arrival_time uses departure_time; 25:10:00 is 90600 s; route_id from trips.txt."""
+    schedule = rc.load_schedule(gtfs_zip(tmp_path / "2026-11-01" / "google_transit.zip"))
+    by_key = schedule.set_index(["trip_id", "stop_sequence"])
+    assert by_key.loc[("T1", 3), "arrival_s"] == 8 * 3600 + 300
+    assert by_key.loc[("T2", 1), "arrival_s"] == 90600
+    assert by_key.loc[("T2", 1), "route_id"] == "R2"
+
+
+def test_read_source(tmp_path):
+    """SOURCE.txt names are joined with "+"; a missing file gives None."""
+    (tmp_path / "2026-11-05").mkdir()
+    (tmp_path / "2026-11-05" / "SOURCE.txt").write_text("translink\ntransitland\n")
+    assert rc.read_source(tmp_path, DAY) == "translink+transitland"
+    assert rc.read_source(tmp_path, date(2026, 11, 6)) is None
+
+
+def write_day(root: Path) -> None:
+    """Write T1's polls as part files, SOURCE.txt and two static versions under root/data."""
+    parsed = root / "data" / "parsed"
+    by_poll: dict[datetime, list[dict]] = {}
+    for r in t1_run():
+        by_poll.setdefault(r["poll_time_utc"], []).append(r)
+    for poll, rows in by_poll.items():
+        folder = parsed / f"{poll:%Y-%m-%d}" / "trip_updates"
+        write_part(rows, folder, poll, TRIP_UPDATE_SCHEMA)
+    poll = local(8, 2, 30)
+    folder = parsed / f"{poll:%Y-%m-%d}" / "vehicle_positions"
+    write_part([vp(poll, "T1", 3, "IN_TRANSIT_TO")], folder, poll, VEHICLE_POSITION_SCHEMA)
+    raw = root / "data" / "raw" / "2026-11-05"
+    raw.mkdir(parents=True)
+    (raw / "SOURCE.txt").write_text("transitland\n")
+    static = root / "data" / "static"
+    gtfs_zip(static / "2026-11-01" / "google_transit.zip")
+    newer = gtfs_zip(static / "2026-11-06" / "google_transit.zip")  # after DAY: must not be used
+    with zipfile.ZipFile(newer, "w") as archive:
+        archive.writestr("stop_times.txt", "trip_id,arrival_time,stop_id,stop_sequence\n")
+        archive.writestr("trips.txt", "route_id,trip_id\n")
+
+
+def test_build_day_writes_labels_from_files(tmp_path):
+    """build_day reads parts, picks the static version in effect, and writes the parquet."""
+    write_day(tmp_path)
+    data = tmp_path / "data"
+    path, report = rc.build_day(
+        DAY, data / "parsed", data / "raw", data / "static", data / "labels"
+    )
+    assert path == data / "labels" / "2026-11-05.parquet"
+    assert report.static_version == "2026-11-01"
+    table = pq.read_table(path)
+    assert table.schema.equals(ARRIVALS_SCHEMA) and table.num_rows == 3
+    assert set(table["source"].to_pylist()) == {"transitland"}
+    assert table["vp_arrival_utc"].to_pylist()[0] == local(8, 2, 30)
+
+
+def test_build_day_without_static_raises(tmp_path):
+    """No static version on or before the date is an error."""
+    with pytest.raises(FileNotFoundError, match="no static GTFS"):
+        rc.build_day(DAY, tmp_path, tmp_path, tmp_path / "static", tmp_path / "labels")
+
+
+def test_load_polls_without_files_is_empty(tmp_path):
+    """A date with no parsed folders gives an empty table with the feed schema."""
+    table = rc.load_polls(tmp_path, DAY, "trip_updates")
+    assert table.num_rows == 0 and table.schema.equals(TRIP_UPDATE_SCHEMA)
+
+
+def test_cli_prints_cleaning_table_and_cross_check(tmp_path, capsys):
+    """The CLI prints each rule with count and percent, the final rows and the cross-check."""
+    shutil.copytree(REPO / "configs", tmp_path / "configs")
+    write_day(tmp_path)
+    assert build_labels.main(["--start", "2026-11-05", "--end", "2026-11-06"], tmp_path) == 0
+    out = capsys.readouterr().out
+    assert "service date 2026-11-05  static GTFS 2026-11-01" in out
+    for rule in rc.RULES:
+        assert rule in out
+    assert "final" in out and "vehicle-position cross-check: n=1" in out
+    assert "no trip_updates parsed for this date" in out  # 2026-11-06
+    assert "all dates: vehicle-position cross-check" in out
+
+
+def test_cli_rejects_end_before_start():
+    """--end before --start is a usage error."""
+    with pytest.raises(SystemExit):
+        build_labels.parse_args(["--start", "2026-11-06", "--end", "2026-11-05"])

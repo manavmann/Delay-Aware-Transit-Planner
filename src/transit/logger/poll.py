@@ -41,7 +41,7 @@ from transit.schemas import UTC_TIMESTAMP
 # A fixed name, because this module's __name__ is "__main__" under `python -m`.
 log = logging.getLogger("transit.logger.poll")
 
-# Hard rule from CLAUDE.md: never poll faster than this against the real API.
+# Project rule: never poll faster than this against the real API.
 MIN_REAL_INTERVAL_S = 150
 
 # The key was rejected: retrying cannot help, so these are never retried.

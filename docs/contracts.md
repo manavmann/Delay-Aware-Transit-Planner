@@ -25,8 +25,14 @@ One row per observed arrival of a trip at a stop.
 | scheduled_arrival_utc | timestamp[ms, UTC] | |
 | observed_arrival_utc | timestamp[ms, UTC] | |
 | delay_s | int32 | observed minus scheduled, in seconds |
-| label_source | string | how the observed time was obtained |
-| label_age_s | int32 | age of the observation used for the label, in seconds |
+| label_source | string | `trip_update` (last prediction before the stop dropped out) or `vehicle_position` (bus seen STOPPED_AT the stop, used only when there is no trip-update label) |
+| label_age_s | int32 | observed arrival minus the poll time of the observation used, in seconds |
+| vp_arrival_utc | timestamp[ms, UTC] | first vehicle position at or past the stop (cross-check); null if none |
+| time_source | string | `arrival` or `departure` (fallback) event of the trip-update prediction; null for `vehicle_position` labels |
+| source | string | realtime source from `data/raw/<UTC date>/SOURCE.txt` for the poll used (`translink`, `transitland`, joined with `+` if the day used both); null if missing |
+
+Built by `scripts/build_labels.py` into `data/labels/<service_date>.parquet`; the rules are in
+`src/transit/labels/reconstruct.py`.
 
 ## weather
 
