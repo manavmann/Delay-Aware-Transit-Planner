@@ -1,5 +1,9 @@
 """Poll the TransLink GTFS-Realtime feeds and save the raw bytes (Milestone 1 skeleton).
 
+The feeds come from the source set by `source:` in configs/routes.yaml: TransLink's API directly,
+or Transitland's cached snapshot of the same feeds. Only the download differs; saving and parsing
+are the same for both.
+
 Run with `python -m transit.logger.poll --dry-run --max-ticks 3 --interval 2`.
 """
 
@@ -42,6 +46,26 @@ MIN_REAL_INTERVAL_S = 150
 
 # The key was rejected: retrying cannot help, so these are never retried.
 AUTH_STATUSES = (401, 403)
+# Per realtime source: the .env variable that holds the key, where the key goes in the request,
+# and the HTTP statuses that retrying cannot fix, with what each one means.
+SOURCES = {
+    "translink": {
+        "key_env": "TRANSLINK_API_KEY",
+        "key_in": "query",
+        "no_retry": {401: "key rejected", 403: "key rejected"},
+    },
+    "transitland": {
+        "key_env": "TRANSITLAND_API_KEY",
+        "key_in": "header",
+        "no_retry": {
+            401: "key, plan or feed license does not allow realtime download",
+            403: "key, plan or feed license does not allow realtime download",
+            404: "no cached realtime snapshot for this feed",
+        },
+    },
+}
+# Used when the transitland: block in configs/routes.yaml leaves a cap out.
+TRANSITLAND_DEFAULT_CAP = 990
 # After this many ticks in a row where every feed was rejected, back off for AUTH_FAIL_SLEEP_S.
 AUTH_FAIL_TICKS = 3
 AUTH_FAIL_SLEEP_S = 3600
@@ -51,6 +75,10 @@ BUDGET_RESUME_LOCAL = (0, 5)
 
 class BudgetExhausted(Exception):
     """The daily request count has reached the safety cap."""
+
+
+class MonthlyCapReached(BudgetExhausted):
+    """The calendar-month request count has reached the source's monthly_cap."""
 
 
 class FeedError(Exception):
@@ -73,6 +101,25 @@ def find_repo_root(start: Path | None = None) -> Path:
 def load_config(root: Path) -> dict:
     """Load configs/routes.yaml from the repo root."""
     return yaml.safe_load((root / "configs" / "routes.yaml").read_text(encoding="utf-8"))
+
+
+def source_settings(cfg: dict, source: str | None = None) -> dict:
+    """Return the settings of a realtime source (default: the config's `source:`, else translink).
+
+    Keys: name, feeds, daily_cap, safety_cap, counter_file, key_env, key_in, no_retry, and for
+    sources with a monthly quota also monthly_cap and monthly_counter_file. TransLink uses the
+    `api:` block and paths.counter_file; Transitland uses the `transitland:` block. Each source
+    has its own request counter files.
+    """
+    name = source or cfg.get("source", "translink")
+    if name not in SOURCES:
+        raise ValueError(f"unknown realtime source {name!r}; expected one of {sorted(SOURCES)}")
+    if name == "translink":
+        block = {**cfg["api"], "counter_file": cfg["paths"]["counter_file"]}
+    else:
+        defaults = {"daily_cap": TRANSITLAND_DEFAULT_CAP, "safety_cap": TRANSITLAND_DEFAULT_CAP}
+        block = {**defaults, **cfg[name]}
+    return {"name": name, **SOURCES[name], **block}
 
 
 def in_service(now_local: datetime, start_hour: int = 5, end_hour: int = 1) -> bool:
@@ -100,6 +147,13 @@ def seconds_until_next_day(now_local: datetime, hour: int = 0, minute: int = 5) 
     """Return the real seconds until hour:minute local on the next calendar day."""
     target = now_local.replace(hour=hour, minute=minute, second=0, microsecond=0, fold=0)
     return _seconds_between(now_local, target + timedelta(days=1))
+
+
+def seconds_until_next_month(now_local: datetime, hour: int = 0, minute: int = 5) -> float:
+    """Return the real seconds until hour:minute local on the 1st of the next calendar month."""
+    first = now_local.replace(day=1, hour=hour, minute=minute, second=0, microsecond=0, fold=0)
+    year, month = (first.year + 1, 1) if first.month == 12 else (first.year, first.month + 1)
+    return _seconds_between(now_local, first.replace(year=year, month=month))
 
 
 def notify(message: str, webhook_url: str | None) -> None:
@@ -164,6 +218,14 @@ class Counter:
         return self._count
 
 
+class MonthlyCounter(Counter):
+    """Per-local-calendar-month request count (saved with "date" as YYYY-MM)."""
+
+    def _today(self) -> str:
+        """Return the current local calendar month as YYYY-MM."""
+        return self.clock().strftime("%Y-%m")
+
+
 def request_feed(
     feed: str,
     url: str,
@@ -174,30 +236,49 @@ def request_feed(
     timeout_s: float = 20,
     retries: int = 2,
     dry_run: bool = False,
+    key_in: str = "query",
+    no_retry: dict[int, str] | None = None,
+    monthly: Counter | None = None,
+    monthly_cap: int | None = None,
 ) -> bytes:
     """Fetch a feed in up to 1+retries attempts, counting every attempt against the budget.
 
     Raises BudgetExhausted when the count is at safety_cap, and FeedError if every attempt fails.
-    HTTP 401/403 raise AuthError at once, after counting only that one request.
+    With a monthly counter, every attempt also counts there, and MonthlyCapReached is raised when
+    it is at monthly_cap (checked before the daily cap).
+    The key goes in the `apikey` query parameter, or the `apikey` header when key_in is "header".
+    A status in no_retry (default: TransLink's 401/403) raises at once, after counting only that
+    one request: AuthError for 401/403, FeedError otherwise, with the status's meaning.
     In dry-run mode there is no network call and fake bytes are returned.
     """
+    no_retry = SOURCES["translink"]["no_retry"] if no_retry is None else no_retry
+    key = {"apikey": api_key}
+    auth = {"headers": key} if key_in == "header" else {"params": key}
     error = "no attempts made"
     for _ in range(1 + retries):
+        if monthly is not None and monthly.count >= monthly_cap:
+            raise MonthlyCapReached(
+                f"{monthly.count} requests this month, monthly cap is {monthly_cap}"
+            )
         if counter.count >= safety_cap:
             raise BudgetExhausted(f"{counter.count} requests today, safety cap is {safety_cap}")
         counter.increment()
+        if monthly is not None:
+            monthly.increment()
         if dry_run:
             return f"DRY_RUN_FAKE_FEED {feed}".encode()
         try:
-            response = requests.get(url, params={"apikey": api_key}, timeout=timeout_s)
+            response = requests.get(url, **auth, timeout=timeout_s)
         except requests.RequestException as exc:
             # str(exc) can include the full URL, and so the API key. Keep only the type name.
             error = type(exc).__name__
             continue
         if response.status_code == 200:
             return response.content
-        if response.status_code in AUTH_STATUSES:
-            raise AuthError(f"HTTP {response.status_code} (key rejected, not retried)")
+        status = response.status_code
+        if status in no_retry:
+            error_type = AuthError if status in AUTH_STATUSES else FeedError
+            raise error_type(f"HTTP {status} ({no_retry[status]}, not retried)")
         error = f"HTTP {response.status_code}"
     raise FeedError(f"{error} after {1 + retries} attempts")
 
@@ -208,6 +289,15 @@ def save_raw(raw: bytes, feed: str, raw_dir: Path, now_utc: datetime | None = No
     path = Path(raw_dir) / now_utc.strftime("%Y-%m-%d") / f"{feed}_{now_utc:%H%M%S}.pb.gz"
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(gzip.compress(raw))
+    return path
+
+
+def record_source(day_dir: Path, source: str) -> Path:
+    """List the realtime source in day_dir/SOURCE.txt (one name per line), once per source."""
+    path = Path(day_dir) / "SOURCE.txt"
+    names = path.read_text(encoding="utf-8").split() if path.exists() else []
+    if source not in names:
+        path.write_text("".join(f"{name}\n" for name in [*names, source]), encoding="utf-8")
     return path
 
 
@@ -541,13 +631,16 @@ def poll_tick(
     counter: Counter,
     dry_run: bool,
     parse_ctx: ParseContext | None = None,
+    monthly: Counter | None = None,
 ) -> dict[str, str]:
     """Poll each feed once and log one line per feed. Only BudgetExhausted propagates.
+
+    monthly is the source's calendar-month counter, if it has a monthly_cap.
 
     Returns each feed's outcome: "ok" (the API answered 200), "auth" (401/403) or "error".
     Parsing is skipped when parse_ctx is None (dry runs have fake bytes and no static GTFS).
     """
-    polling, api = cfg["polling"], cfg["api"]
+    polling, api = cfg["polling"], source_settings(cfg)
     outcomes: dict[str, str] = {}
     for feed, url in api["feeds"].items():
         outcomes[feed] = "error"
@@ -561,10 +654,15 @@ def poll_tick(
                 timeout_s=polling["timeout_s"],
                 retries=polling["retries"],
                 dry_run=dry_run,
+                key_in=api["key_in"],
+                no_retry=api["no_retry"],
+                monthly=monthly,
+                monthly_cap=api.get("monthly_cap"),
             )
             outcomes[feed] = "ok"  # a later save or parse error does not undo a good response
             poll_time = datetime.now(timezone.utc)
             path = save_raw(raw, feed, raw_dir, poll_time)  # Log raw, derive later.
+            record_source(path.parent, api["name"])
             parsed = "parse=skipped"
             if parse_ctx is not None:
                 result = parse_feed(raw, feed, parse_ctx, poll_time)
@@ -578,17 +676,30 @@ def poll_tick(
         except Exception as exc:
             if isinstance(exc, AuthError):
                 outcomes[feed] = "auth"
-            log.error("%s ERR %s requests_today=%d/%d", feed, exc, counter.count, api["daily_cap"])
+            log.error(
+                "%s ERR %s requests_today=%d/%d%s",
+                feed,
+                exc,
+                counter.count,
+                api["daily_cap"],
+                _month_note(monthly, api),
+            )
         else:
             log.info(
-                "%s OK %s %s requests_today=%d/%d",
+                "%s OK %s %s requests_today=%d/%d%s",
                 feed,
                 path.name,
                 parsed,
                 counter.count,
                 api["daily_cap"],
+                _month_note(monthly, api),
             )
     return outcomes
+
+
+def _month_note(monthly: Counter | None, api: dict) -> str:
+    """Return " requests_month=N/cap" for a source with a monthly counter, else ""."""
+    return "" if monthly is None else f" requests_month={monthly.count}/{api['monthly_cap']}"
 
 
 def run_loop(
@@ -605,15 +716,21 @@ def run_loop(
 ) -> int:
     """Poll until max_ticks is reached (forever if None) and return 0.
 
-    BUDGET_STOP (safety cap reached) sleeps until 00:05 local the next day. AUTH_FAIL (every
-    feed rejected with 401/403 for AUTH_FAIL_TICKS ticks in a row) sleeps AUTH_FAIL_SLEEP_S.
-    Both are posted to the Discord webhook when one is set. Either sleep counts as a tick's wait.
+    BUDGET_STOP (safety cap reached) sleeps until 00:05 local the next day. MONTHLY_CAP_STOP
+    (the source's monthly_cap reached) sleeps until 00:05 local on the 1st of next month.
+    AUTH_FAIL (every feed rejected with 401/403 for AUTH_FAIL_TICKS ticks in a row) sleeps
+    AUTH_FAIL_SLEEP_S. All three are posted to the Discord webhook when one is set. Each of
+    these sleeps counts as a tick's wait.
     """
     polling, paths = cfg["polling"], cfg["paths"]
     tz = ZoneInfo(polling["timezone"])
     clock = clock or (lambda: datetime.now(tz))
     interval_s = polling["interval_s"] if interval_s is None else interval_s
-    counter = Counter(root / paths["counter_file"], clock)
+    source = source_settings(cfg)
+    counter = Counter(root / source["counter_file"], clock)
+    monthly = None
+    if source.get("monthly_cap") is not None:
+        monthly = MonthlyCounter(root / source["monthly_counter_file"], clock)
     raw_dir = root / paths["raw_dir"]
 
     ticks = 0
@@ -635,7 +752,16 @@ def run_loop(
                 log.error("static GTFS refresh failed: %s", exc)
         wait_s = None
         try:
-            outcomes = poll_tick(cfg, raw_dir, api_key, counter, dry_run, parse_ctx)
+            outcomes = poll_tick(cfg, raw_dir, api_key, counter, dry_run, parse_ctx, monthly)
+        except MonthlyCapReached as exc:
+            hour, minute = BUDGET_RESUME_LOCAL
+            wait_s = seconds_until_next_month(clock(), hour, minute)
+            message = (
+                f"MONTHLY_CAP_STOP {exc}; sleeping {wait_s:.0f} s until {hour:02d}:{minute:02d} "
+                "local on the 1st of next month"
+            )
+            log.error(message)
+            notify(message, webhook_url)
         except BudgetExhausted as exc:
             hour, minute = BUDGET_RESUME_LOCAL
             wait_s = seconds_until_next_day(clock(), hour, minute)
@@ -653,7 +779,7 @@ def run_loop(
                 wait_s = AUTH_FAIL_SLEEP_S
                 message = (
                     f"AUTH_FAIL every feed got HTTP 401/403 for {auth_streak} ticks in a row; "
-                    f"check TRANSLINK_API_KEY. Sleeping {wait_s // 60} min before trying again"
+                    f"check {source['key_env']}. Sleeping {wait_s // 60} min before trying again"
                 )
                 log.error(message)
                 notify(message, webhook_url)
@@ -702,10 +828,14 @@ def main(argv: list[str] | None = None) -> int:
     except ValueError as exc:
         parser.error(str(exc))
 
+    try:
+        key_env = source_settings(cfg)["key_env"]
+    except (ValueError, KeyError) as exc:
+        parser.error(f"bad realtime source settings in configs/routes.yaml: {exc}")
     load_dotenv(root / ".env")
-    api_key = os.environ.get("TRANSLINK_API_KEY")
+    api_key = os.environ.get(key_env)
     if not api_key and not args.dry_run:
-        print("TRANSLINK_API_KEY is not set; add it to .env or use --dry-run", file=sys.stderr)
+        print(f"{key_env} is not set; add it to .env or use --dry-run", file=sys.stderr)
         return 2
 
     setup_logging(root / cfg["paths"]["log_file"])

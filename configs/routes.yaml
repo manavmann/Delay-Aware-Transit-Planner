@@ -14,12 +14,35 @@ polling:
   timeout_s: 20
   retries: 2 # every retry counts against the budget
 
-api:
+# Realtime source for the logger and scripts/live_check.py:
+#   translink   - TransLink's GTFS-RT API directly (settings in api:, key TRANSLINK_API_KEY)
+#   transitland - Transitland's latest cached snapshot of the same feeds (settings in
+#                 transitland:, key TRANSITLAND_API_KEY)
+source: transitland
+
+api: # translink source
   daily_cap: 1000
   safety_cap: 990
   feeds:
     trip_updates: https://gtfsapi.translink.ca/v3/gtfsrealtime
     vehicle_positions: https://gtfsapi.translink.ca/v3/gtfsposition
+
+transitland:
+  # Transitland REST API v2, download_latest_rt for Onestop ID f-translink~rt (protobuf). The key
+  # is sent in the `apikey` header, never in the URL. 401/403/404 are not retried.
+  # CHECK THE TRANSITLAND PLAN'S LIMITS BEFORE ANY LONG RUN: plans set monthly REST quotas
+  # (Hobbyist/Academic: 50,000/month; free Explorer: 5,000/month), while both feeds every 150 s
+  # for 20 h is about 960 requests/day. Default daily cap if omitted: 990/day.
+  daily_cap: 990 # only shown in log lines
+  safety_cap: 990
+  counter_file: logs/request_count_transitland.json # separate from TransLink's counter
+  # Calendar month in America/Vancouver. At the cap the logger logs MONTHLY_CAP_STOP and sleeps
+  # until 00:05 local on the 1st of next month. Kept below the plan's 50,000/month.
+  monthly_cap: 48000
+  monthly_counter_file: logs/request_count_transitland_month.json
+  feeds:
+    trip_updates: https://transit.land/api/v2/rest/feeds/f-translink~rt/download_latest_rt/trip_updates.pb
+    vehicle_positions: https://transit.land/api/v2/rest/feeds/f-translink~rt/download_latest_rt/vehicle_positions.pb
 
 static:
   url: https://gtfs-static.translink.ca/gtfs/google_transit.zip # no API key, not counted

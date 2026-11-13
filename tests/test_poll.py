@@ -10,7 +10,8 @@ import requests
 
 from transit.logger import poll
 
-CFG = poll.load_config(poll.find_repo_root())
+# These tests cover the TransLink source, whatever configs/routes.yaml sets as the default.
+CFG = {**poll.load_config(poll.find_repo_root()), "source": "translink"}
 SECRET = "not-a-real-key"
 
 
