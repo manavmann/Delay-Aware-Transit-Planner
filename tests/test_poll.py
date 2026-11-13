@@ -363,3 +363,53 @@ def test_run_loop_logs_errors_and_continues(tmp_path, monkeypatch, caplog):
     with caplog.at_level(logging.INFO, logger="transit.logger.poll"):
         assert poll.run_loop(CFG, tmp_path, None, dry_run=True, max_ticks=2) == 0
     assert caplog.text.count("ERR disk full") == 2 * len(CFG["api"]["feeds"])
+
+
+def test_log_formatter_puts_utc_first_then_vancouver_time():
+    """Lines read "<UTC>Z [<local> PT] LEVEL message"; 07:43:21Z is 00:43:21 in Vancouver."""
+    created = datetime(2026, 11, 13, 7, 43, 21, tzinfo=timezone.utc).timestamp()
+    record = logging.makeLogRecord(
+        {"msg": "trip_updates OK x", "levelname": "INFO", "levelno": 20, "created": created}
+    )
+    line = poll.LogFormatter().format(record)
+    assert line == "2026-11-13T07:43:21Z [00:43:21 PT] INFO trip_updates OK x"
+
+
+def test_log_formatter_local_time_crosses_midnight():
+    """Just after 07:00Z the local time is just after midnight, still on the previous date."""
+    created = datetime(2026, 11, 14, 7, 0, 5, tzinfo=timezone.utc).timestamp()
+    record = logging.makeLogRecord({"msg": "m", "levelname": "INFO", "created": created})
+    assert poll.LogFormatter().format(record).startswith("2026-11-14T07:00:05Z [00:00:05 PT] ")
+
+
+def test_health_check_pattern_matches_real_log_lines(tmp_path):
+    """The OK-line pattern in deploy/health_check.sh matches setup_logging's output and the older
+    format, and its first token is the UTC timestamp. Runs everywhere, unlike the bash tests."""
+    import re
+
+    script = (poll.find_repo_root() / "deploy" / "health_check.sh").read_text(encoding="utf-8")
+    pattern = re.search(r"grep -E '([^']+)'", script).group(1)
+    root = logging.getLogger()
+    before, filters = list(poll.log.handlers), list(root.filters)
+    factory, level = logging.getLogRecordFactory(), poll.log.level
+    log_file = tmp_path / "logger.log"
+    try:
+        poll.setup_logging(log_file)
+        poll.log.info("trip_updates OK trip_updates_074321.pb.gz rows=3 requests_today=2/990")
+        poll.log.error("vehicle_positions ERR HTTP 500 after 3 attempts requests_today=5/990")
+        for handler in poll.log.handlers:
+            handler.flush()
+        ok_line, err_line = log_file.read_text(encoding="utf-8").splitlines()
+    finally:
+        for handler in [h for h in poll.log.handlers if h not in before]:
+            poll.log.removeHandler(handler)
+            handler.close()
+        root.filters[:] = filters
+        logging.setLogRecordFactory(factory)
+        poll.log.setLevel(level)
+    assert re.match(r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ \[\d\d:\d\d:\d\d PT\] INFO ", ok_line)
+    assert re.match(pattern, ok_line) and not re.match(pattern, err_line)
+    old = "2026-11-12T05:07:04Z INFO trip_updates OK trip_updates_050704.pb.gz rows=3"
+    assert re.match(pattern, old)
+    stamp = datetime.strptime(ok_line.split(" ")[0], "%Y-%m-%dT%H:%M:%SZ")
+    assert abs((datetime.now(timezone.utc).replace(tzinfo=None) - stamp).total_seconds()) < 60

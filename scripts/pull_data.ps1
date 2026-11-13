@@ -16,8 +16,8 @@ param(
     # The repo folder on the server: relative to the server user's home folder, or absolute.
     # Do not use ~ here.
     [string]$REPO_DIR = "Delay-Aware-Transit-Planner",
-    # Where the copies go on this PC. Kept outside the repo's data/raw, which is for the
-    # simulated archive backfill.
+    # Where the copies go on this PC. Kept outside the repo's data/raw, so a copy never mixes
+    # with files in the working tree.
     [string]$LOCAL_DIR = "$env:USERPROFILE\transit-server-data",
     # Which data/<kind> folders to sync. static holds the GTFS version in effect on each day.
     [string[]]$KINDS = @("raw", "parsed", "static")

@@ -35,6 +35,11 @@ def arrivals_rows(rng: np.random.Generator, n: int = 8) -> dict:
         "delay_s": delays,
         "label_source": ["sample"] * n,
         "label_age_s": [int(a) for a in rng.integers(0, 150, n)],
+        "vp_arrival_utc": [
+            o + timedelta(seconds=20) if i % 4 else None for i, o in enumerate(observed)
+        ],
+        "time_source": ["departure" if i % 4 == 3 else "arrival" for i in range(n)],
+        "source": ["sample"] * n,
     }
 
 

@@ -25,8 +25,14 @@ One row per observed arrival of a trip at a stop.
 | scheduled_arrival_utc | timestamp[ms, UTC] | |
 | observed_arrival_utc | timestamp[ms, UTC] | |
 | delay_s | int32 | observed minus scheduled, in seconds |
-| label_source | string | how the observed time was obtained |
-| label_age_s | int32 | age of the observation used for the label, in seconds |
+| label_source | string | `trip_update` (last prediction before the stop dropped out) or `vehicle_position` (bus seen STOPPED_AT the stop, used only when there is no trip-update label) |
+| label_age_s | int32 | observed arrival minus the poll time of the observation used, in seconds |
+| vp_arrival_utc | timestamp[ms, UTC] | first vehicle position at or past the stop (cross-check); null if none |
+| time_source | string | `arrival` or `departure` (fallback) event of the trip-update prediction; null for `vehicle_position` labels |
+| source | string | realtime source from `data/raw/<UTC date>/SOURCE.txt` for the poll used (`translink`, `transitland`, joined with `+` if the day used both); null if missing |
+
+Built by `scripts/build_labels.py` into `data/labels/<service_date>.parquet`; the rules are in
+`src/transit/labels/reconstruct.py`.
 
 ## weather
 
@@ -63,6 +69,42 @@ The planner builds this table from stops.txt for every boarding point (location_
 the settings in `configs/routes.yaml` (`planner:`): stops within 400 m straight-line distance,
 `walk_s = ceil(distance / 1.2 m/s + 60 s)`. It is cached per static GTFS version at
 `data/static/<version>/transfers_400m_1.2mps_60s.parquet`.
+
+## features
+
+One row per row of the arrivals table: the model inputs for that arrival and its target.
+
+| column | type | role | notes |
+|---|---|---|---|
+| trip_id | string | id | GTFS trip_id |
+| service_date | date32 | id | GTFS service day, as in arrivals |
+| scheduled_arrival_utc | timestamp[ms, UTC] | id | |
+| route_id | string | input | GTFS route_id (categorical) |
+| stop_id | string | input | GTFS stop_id (categorical) |
+| stop_sequence | int32 | input | from stop_times.txt |
+| stop_frac | float64 | input | position along the trip: the stop's rank among the trip's scheduled stops divided by (number of stops - 1); 0 at the first stop, 1 at the last, 0 for a one-stop trip |
+| hour_local | int8 | input | hour (0-23) of scheduled_arrival_utc on the America/Vancouver clock |
+| day_of_week | int8 | input | day of week of service_date, 0 = Monday. A 25:10 stop keeps its service day (hour_local 1, day_of_week of the previous calendar day) |
+| is_holiday | bool | input | service_date is Oct 12 (Thanksgiving) or Nov 11 (Remembrance Day) |
+| minutes_since_trip_start | float64 | input | scheduled arrival minus the scheduled time of the trip's first stop, in minutes |
+| delay_s | int32 | target | from arrivals |
+
+- **id** columns identify the row and are never model inputs. **target** is what the model
+  predicts.
+- **No live inputs.** Every input must be known when the trip is planned, from the schedule and
+  calendar alone. Nothing observed in real time may be an input: not the bus's current or latest
+  delay, `label_age_s`, `vp_arrival_utc`, `observed_arrival_utc`, `label_source`,
+  `time_source`, `source`, nor anything derived from them. `assert_no_live_inputs` in
+  `src/transit/features/build.py` raises if an input column is one of these, is the target, or
+  has `delay`, `observed`, `live`, `vp_`, `label_`, `predicted` or `realtime` in its name. Models
+  take their inputs through `model_inputs()`, which runs that check.
+- `stop_frac` and `minutes_since_trip_start` use the full trip from the static GTFS version in
+  effect on the service date (the same version the labels were built with), not only the stops
+  that have labels.
+
+Built by `src/transit/features/build.py` (`python -m transit.features.build --start --end
+[--data-root PATH]`) into `data/features/<service_date>.parquet`. `scripts/run_baseline.py`
+rebuilds any file that is missing or older than its labels file.
 
 ## planner output
 

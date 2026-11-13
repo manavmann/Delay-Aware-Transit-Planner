@@ -37,8 +37,11 @@ problem=""
 if [[ ! -f "$LOG_FILE" ]]; then
   problem="logs/logger.log does not exist"
 else
-  # Log lines look like: 2026-11-12T05:07:04Z INFO trip_updates OK trip_updates_050704.pb.gz ...
-  last_ok=$(tail -n 2000 "$LOG_FILE" | grep -E '^[0-9T:-]+Z INFO [a-z_]+ OK ' | tail -n 1 || true)
+  # Log lines look like:
+  #   2026-11-13T07:43:21Z [00:43:21 PT] INFO trip_updates OK trip_updates_074321.pb.gz ...
+  # The bracketed local time is optional, so lines written before it was added still match.
+  # Only the leading UTC timestamp is parsed.
+  last_ok=$(tail -n 2000 "$LOG_FILE" | grep -E '^[0-9T:-]+Z (\[[0-9:]+ PT\] )?INFO [a-z_]+ OK ' | tail -n 1 || true)
   if [[ -z "$last_ok" ]]; then
     problem="no OK line in the last 2000 lines of logs/logger.log"
   else
@@ -63,9 +66,10 @@ if [[ -f "$ENV_FILE" ]]; then
 fi
 if [[ -n "$webhook" ]]; then
   # The message has no quotes or backslashes (the timestamp matched the regex above), so it can
-  # go into the JSON as is.
-  if ! curl -fsS -m 15 -o /dev/null -H "Content-Type: application/json" \
-    -d "{\"content\": \"$message\"}" "$webhook" 2>/dev/null; then
+  # go into the JSON as is. The URL reaches curl as config on stdin (-K -), never as an argument,
+  # so it does not show in ps; printf is a bash builtin, so it starts no process either.
+  if ! printf 'url = "%s"\n' "$webhook" | curl -fsS -m 15 -o /dev/null -K - \
+    -H "Content-Type: application/json" -d "{\"content\": \"$message\"}" 2>/dev/null; then
     echo "could not post the warning to Discord (webhook URL not shown)"
   fi
 fi
