@@ -26,14 +26,24 @@ VANCOUVER = ZoneInfo("America/Vancouver")
 DAY = date(2026, 11, 5)
 START = "20261105"
 
-# T1 has non-consecutive stop_sequence values (1, 3, 7). T2 runs past midnight (24:50:00).
+# T1 has non-consecutive stop_sequence values (0, 1, 3, 7). T2 runs past midnight (24:50:00).
+# Each trip starts at stop_sequence 0 (its origin, removed by trip_origin), so the stops the
+# tests poll (1 and up) are ordinary en-route stops.
 SCHEDULE = pd.DataFrame(
     {
-        "trip_id": ["T1", "T1", "T1", "T2", "T2"],
-        "stop_sequence": [1, 3, 7, 1, 2],
-        "stop_id": ["S1", "S3", "S7", "N1", "N2"],
-        "arrival_s": [8 * 3600, 8 * 3600 + 300, 8 * 3600 + 600, 24 * 3600 + 3000, 24 * 3600 + 3300],
-        "route_id": ["R1", "R1", "R1", "R2", "R2"],
+        "trip_id": ["T1", "T1", "T1", "T1", "T2", "T2", "T2"],
+        "stop_sequence": [0, 1, 3, 7, 0, 1, 2],
+        "stop_id": ["S0", "S1", "S3", "S7", "N0", "N1", "N2"],
+        "arrival_s": [
+            7 * 3600 + 3300,
+            8 * 3600,
+            8 * 3600 + 300,
+            8 * 3600 + 600,
+            24 * 3600 + 2700,
+            24 * 3600 + 3000,
+            24 * 3600 + 3300,
+        ],
+        "route_id": ["R1", "R1", "R1", "R1", "R2", "R2", "R2"],
     }
 )
 
@@ -234,6 +244,50 @@ def test_unknown_trip_is_dropped_and_counted():
     assert report.removed["unknown_trip"] == 1 and all(k[0] != "GHOST" for k in rows)
 
 
+def test_trip_origin_is_dropped_and_counted():
+    """The trip's lowest scheduled stop_sequence is removed even when it has a prediction."""
+    origin = [tu(local(7, 50), "T1", 0, local(7, 55)), filler(local(7, 52, 30))]
+    rows, report = run(origin + t1_run())
+    assert ("T1", 0) not in rows and report.removed["trip_origin"] == 1
+    assert report.reconstructed == 4 and report.final == 3
+
+
+def test_trip_origin_uses_the_schedule_minimum_not_the_first_listed_stop():
+    """A trip first seen mid-route keeps its first listed stop; the origin is not sequence 1."""
+    schedule = pd.DataFrame(
+        {
+            "trip_id": ["T3", "T3", "T3"],
+            "stop_sequence": [5, 6, 9],
+            "stop_id": ["A", "B", "C"],
+            "arrival_s": [8 * 3600, 8 * 3600 + 120, 8 * 3600 + 300],
+            "route_id": ["R1", "R1", "R1"],
+        }
+    )
+    polls = []
+    for k in range(4):
+        poll = local(7, 55) + timedelta(seconds=150 * k)
+        polls.append(filler(poll))
+        for seq, minute in ((5, 0), (6, 2), (9, 5)):
+            if poll < local(8, minute):
+                polls.append(tu(poll, "T3", seq, local(8, minute)))
+    table, report = rc.reconstruct(
+        pa.Table.from_pylist(polls, schema=TRIP_UPDATE_SCHEMA),
+        VEHICLE_POSITION_SCHEMA.empty_table(),
+        schedule,
+        DAY,
+    )
+    assert report.removed["trip_origin"] == 1
+    assert table["stop_sequence"].to_pylist() == [6]  # 9 is unresolved (no later poll)
+
+
+def test_trip_origin_sits_between_unknown_stop_sequence_and_cancellations():
+    """Rules apply in order: a cancelled origin counts once, under trip_origin."""
+    rows_in = t1_run() + [tu(local(7, 50), "T1", 0, local(7, 55), rel="CANCELED")]
+    _, report = run(rows_in)
+    assert report.removed["trip_origin"] == 1 and report.removed["canceled_or_skipped"] == 0
+    assert list(rc.RULES).index("trip_origin") == list(rc.RULES).index("unknown_stop_sequence") + 1
+
+
 def no_sequence(poll, trip, stop_id):
     """Return a trip_updates row that names a stop but has no stop_sequence."""
     return {**tu(poll, trip, None, local(8, 3)), "stop_id": stop_id}
@@ -329,15 +383,18 @@ def test_empty_input_gives_empty_table():
 
 
 def gtfs_zip(path: Path) -> Path:
-    """Write a tiny GTFS zip (stop_times with a blank arrival_time and a 25:10 time)."""
+    """Write a tiny GTFS zip (stop_times with a blank arrival_time and a 25:10 time; each trip
+    starts at an origin stop_sequence 0)."""
     path.parent.mkdir(parents=True, exist_ok=True)
     with zipfile.ZipFile(path, "w") as archive:
         archive.writestr(
             "stop_times.txt",
             "trip_id,arrival_time,departure_time,stop_id,stop_sequence\n"
+            "T1,07:55:00,07:55:00,S0,0\n"
             "T1,08:00:00,08:00:00,S1,1\n"
             "T1,,08:05:00,S3,3\n"
             "T1,08:10:00,08:10:00,S7,7\n"
+            "T2,25:00:00,25:00:00,N0,0\n"
             "T2,25:10:00,25:10:00,N1,1\n",
         )
         archive.writestr("trips.txt", "route_id,service_id,trip_id\nR1,1,T1\nR2,1,T2\n")
@@ -423,6 +480,36 @@ def test_cli_prints_cleaning_table_and_cross_check(tmp_path, capsys):
     assert "final" in out and "vehicle-position cross-check: n=1" in out
     assert "no trip_updates parsed for this date" in out  # 2026-11-06
     assert "all dates: vehicle-position cross-check" in out
+
+
+def test_cli_data_root_reads_and_writes_outside_repo(tmp_path, capsys):
+    """--data-root reads parsed/raw/static from that folder and writes labels there."""
+    repo, server = tmp_path / "repo", tmp_path / "server"
+    shutil.copytree(REPO / "configs", repo / "configs")
+    write_day(server)  # writes server/data/{parsed,raw,static}
+    data_root = server / "data"
+    args = ["--start", "2026-11-05", "--end", "2026-11-05", "--data-root", str(data_root)]
+    assert build_labels.main(args, repo) == 0
+    assert "static GTFS 2026-11-01" in capsys.readouterr().out
+    assert pq.read_table(data_root / "labels" / "2026-11-05.parquet").num_rows == 3
+    assert not (repo / "data").exists()
+
+
+def test_data_dirs_default_and_override(tmp_path):
+    """Without --data-root the configured repo paths are used; with it, <data-root>/<name>."""
+    paths = {"parsed_dir": "data/parsed", "raw_dir": "data/raw", "static_dir": "data/static"}
+    default = build_labels.data_dirs(paths, tmp_path)
+    assert default["parsed_dir"] == tmp_path / "data" / "parsed"
+    assert default["labels_dir"] == tmp_path / "data" / "labels"
+    moved = build_labels.data_dirs(paths, tmp_path, tmp_path / "copy")
+    assert moved == {
+        "parsed_dir": tmp_path / "copy" / "parsed",
+        "raw_dir": tmp_path / "copy" / "raw",
+        "static_dir": tmp_path / "copy" / "static",
+        "labels_dir": tmp_path / "copy" / "labels",
+    }
+    args = build_labels.parse_args(["--start", "2026-11-05", "--end", "2026-11-05"])
+    assert args.data_root is None
 
 
 def test_cli_rejects_end_before_start():

@@ -168,7 +168,8 @@ Leave the server on UTC.
 
 ## 11. Weekly copy to Windows
 
-Set `$SERVER` in `scripts\pull_data.ps1`, then:
+Add `TRANSIT_SERVER=<SERVER_USER>@<SERVER_IP>` to `.env` (not to the script, so the address stays
+out of git), then:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts\pull_data.ps1

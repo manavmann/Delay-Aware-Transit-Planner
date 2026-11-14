@@ -1,8 +1,11 @@
 <#
 Copy finished date folders from the logging server to this PC, skipping the ones you already have.
 
-Run from the repo root in PowerShell (edit $SERVER below first):
+Run from the repo root in PowerShell:
     powershell -ExecutionPolicy Bypass -File scripts\pull_data.ps1
+
+The server login comes from TRANSIT_SERVER in the repo's .env (for example
+TRANSIT_SERVER=ubuntu@203.0.113.25), so the address never sits in a tracked file.
 
 It lists the server's data/raw, data/parsed and data/static date folders (YYYY-MM-DD) over ssh,
 compares them with the folders under $LOCAL_DIR, and scp's only the missing ones. Today's UTC
@@ -11,11 +14,11 @@ folder is copied to "<date>.partial" and renamed when complete, so an interrupte
 on the next run instead of looking finished.
 #>
 param(
-    # EDIT THIS: your server login, as in deploy/SETUP.md (for example ubuntu@203.0.113.25).
-    [string]$SERVER = "<SERVER_USER>@<SERVER_IP>",
+    # The .env file that holds TRANSIT_SERVER, the logging server's login (deploy/SETUP.md).
+    [string]$ENV_FILE = (Join-Path (Split-Path -Parent $PSScriptRoot) ".env"),
     # The repo folder on the server: relative to the server user's home folder, or absolute.
     # Do not use ~ here.
-    [string]$REPO_DIR = "Delay-Aware-Transit-Planner",
+    [string]$REPO_DIR = "transit-planner",
     # Where the copies go on this PC. Kept outside the repo's data/raw, so a copy never mixes
     # with files in the working tree.
     [string]$LOCAL_DIR = "$env:USERPROFILE\transit-server-data",
@@ -25,8 +28,23 @@ param(
 
 $ErrorActionPreference = "Stop"
 
-if ($SERVER -match "[<>]") {
-    Write-Error "Edit `$SERVER at the top of scripts\pull_data.ps1 first (for example ubuntu@203.0.113.25)."
+function Read-EnvValue([string]$Path, [string]$Name) {
+    # Returns the last NAME=value in a .env file (surrounding quotes removed), or "" if absent.
+    $value = ""
+    if (Test-Path -LiteralPath $Path -PathType Leaf) {
+        foreach ($line in Get-Content -LiteralPath $Path) {
+            if ($line -match "^\s*(export\s+)?$Name\s*=\s*(?<value>.*?)\s*$") {
+                $value = $Matches.value -replace '^"(.*)"$', '$1' -replace "^'(.*)'$", '$1'
+            }
+        }
+    }
+    return $value
+}
+
+$SERVER = Read-EnvValue $ENV_FILE "TRANSIT_SERVER"
+if (-not $SERVER -or $SERVER -match "[<>\s]") {
+    Write-Error ("TRANSIT_SERVER is missing or not filled in. Add a line like " +
+        "TRANSIT_SERVER=ubuntu@203.0.113.25 to $ENV_FILE (see .env.example).")
 }
 
 $today = (Get-Date).ToUniversalTime().ToString("yyyy-MM-dd")
