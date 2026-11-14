@@ -143,8 +143,16 @@ The models are built by `scripts/train_quantile.py`, which writes
 
 ## planner output
 
-One itinerary, as JSON. Produced by `transit.planner.astar.plan` and printed by
-`scripts/plan_trip.py`.
+A JSON **list of up to k itineraries** (default k = 5), sorted by arrival time (expected arrival
+in median mode), each in the format below. Produced by `transit.planner.kpaths.plan_k` and
+printed by `scripts/plan_trip.py`. The itineraries differ in their ride legs: no two have the
+same sequence of (route, board stop, alight stop). Fewer than k come back when the network does
+not offer k different ways. `transit.planner.astar.plan` still returns the single fastest
+itinerary in the same format.
+
+`--cost schedule` (default) plans on scheduled times. `--cost median` plans on expected times:
+every bus arrival and departure shifted by the delay model's predicted median (`q50` from
+`predict_delay_quantiles`); SkyTrain keeps its schedule.
 
 ```json
 {
@@ -160,7 +168,9 @@ One itinerary, as JSON. Produced by `transit.planner.astar.plan` and printed by
       "board_stop_name": "SFU Transit Exchange @ Bay 1",
       "alight_stop_name": "Production Station @ Bay 4",
       "scheduled_departure": "2026-11-13T08:08:00-07:00",
-      "scheduled_arrival": "2026-11-13T08:29:10-07:00"
+      "scheduled_arrival": "2026-11-13T08:29:10-07:00",
+      "expected_departure": null,
+      "expected_arrival": null
     }
   ],
   "total_travel_time_s": 3480,
@@ -176,7 +186,7 @@ One itinerary, as JSON. Produced by `transit.planner.astar.plan` and printed by
 | origin, destination | object | `stop_code` is the 5-digit number on the stop sign; `stop_name` from stops.txt |
 | requested_departure | string (ISO 8601) | earliest departure asked for |
 | legs | array | in travel order; see below |
-| total_travel_time_s | int | final arrival minus requested_departure, in seconds (includes the first wait) |
+| total_travel_time_s | int | final arrival minus requested_departure, in seconds (includes the first wait); median mode uses the expected final arrival |
 | n_transfers | int | number of ride legs minus 1 (0 for a one-seat ride); walks are not counted |
 | p_on_time | number or null | probability of arriving on time; null until the delay model is used |
 | arrival_quantiles | object or null | arrival-time quantiles; null until the delay model is used |
@@ -192,6 +202,12 @@ Each leg:
 | alight_stop_name | string | where the leg ends |
 | scheduled_departure | string (ISO 8601) | leg start, scheduled |
 | scheduled_arrival | string (ISO 8601) | leg end, scheduled; for a walk, start plus walk_s |
+| expected_departure | string (ISO 8601) or null | leg start with the predicted median delay (median mode); null in schedule mode |
+| expected_arrival | string (ISO 8601) or null | leg end with the predicted median delay (median mode); null in schedule mode |
+
+In median mode a walk's scheduled times start at the previous ride's scheduled arrival (or the
+requested departure for a first walk), and its expected times start at the previous ride's
+expected arrival.
 
 All times are ISO 8601 with the local UTC offset (B.C. is on permanent UTC-7), for example
 `2026-11-14T01:10:00-07:00`. The offset makes each one an exact instant, and a GTFS time past
@@ -199,4 +215,6 @@ All times are ISO 8601 with the local UTC offset (B.C. is on permanent UTC-7), f
 arrival and the next leg's departure.
 
 When no itinerary exists, the planner raises `NoPathError` with a message naming both stops,
-the departure time and the date; `scripts/plan_trip.py` prints it and exits with status 1.
+the departure time and the date; `scripts/plan_trip.py` prints it and exits with status 1. In
+median mode with no trained quantile model, `scripts/plan_trip.py` prints an error naming where
+it looked and exits with status 1; it never falls back to schedule times.
