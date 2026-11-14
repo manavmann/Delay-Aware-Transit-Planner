@@ -106,6 +106,41 @@ Built by `src/transit/features/build.py` (`python -m transit.features.build --st
 [--data-root PATH]`) into `data/features/<service_date>.parquet`. `scripts/run_baseline.py`
 rebuilds any file that is missing or older than its labels file.
 
+## delay quantiles
+
+`predict_delay_quantiles(rows, model)` in `src/transit/models/conformal.py` returns the five
+calibrated delay quantiles for each row. Monte Carlo samples arrival delays from these.
+
+Input:
+
+- `rows`: a pandas DataFrame with the **input** columns of the features table above
+  (`route_id`, `stop_id`, `stop_sequence`, `stop_frac`, `hour_local`, `day_of_week`,
+  `is_holiday`, `minutes_since_trip_start`), one row per (trip, stop) arrival to predict. Other
+  columns are ignored. The no-live-inputs rule applies: a live column among the inputs raises
+  `LiveFeatureError`. A route or stop not seen in training is allowed (treated as missing).
+- `model`: a `ConformalQuantiles`, loaded once with
+  `ConformalQuantiles.load("<data root>/models/quantile_<split>_<scored part>.json")`.
+
+Output: a pandas DataFrame with the **same index** as `rows` and these float64 columns:
+
+| column | meaning |
+|---|---|
+| q05 | 5th percentile of delay_s |
+| q25 | 25th percentile |
+| q50 | median |
+| q75 | 75th percentile |
+| q95 | 95th percentile |
+
+- Values are delays in seconds, as `delay_s`: observed minus scheduled arrival, positive = late.
+- Each row is non-decreasing: `q05 <= q25 <= q50 <= q75 <= q95`.
+- `[q05, q95]` is the conformally calibrated 90% interval and `[q25, q75]` the calibrated 50%
+  interval; `q50` is the median model's prediction, unchanged by calibration.
+- An empty `rows` gives an empty DataFrame with the same five columns.
+
+The models are built by `scripts/train_quantile.py`, which writes
+`<data root>/models/quantile_<split>_<scored part>.json` and one booster file per quantile
+(`..._q05.txt` to `..._q95.txt`) next to it.
+
 ## planner output
 
 One itinerary, as JSON. Produced by `transit.planner.astar.plan` and printed by
