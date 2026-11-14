@@ -180,18 +180,18 @@ def title_for(days: list[date], window: str) -> str:
 
 def plot(data: HeatmapData, path: Path, title: str) -> Path:
     """Draw the heatmap with the given title and save it as a PNG at path."""
-    import matplotlib
-
-    matplotlib.use("Agg")
-    import matplotlib.pyplot as plt
+    # The Figure class needs no GUI backend, so this never changes a notebook's plotting backend.
+    from matplotlib import colormaps
     from matplotlib.colors import TwoSlopeNorm
+    from matplotlib.figure import Figure
     from matplotlib.transforms import blended_transform_factory
 
     shown = data.shown.to_numpy(np.float64)
-    cmap = plt.get_cmap("RdBu_r").with_extremes(bad="#c8c8c8")
+    cmap = colormaps["RdBu_r"].with_extremes(bad="#c8c8c8")
     norm = TwoSlopeNorm(vmin=NORM_MIN, vcenter=NORM_CENTER, vmax=NORM_MAX)
 
-    fig, ax = plt.subplots(figsize=FIGSIZE)
+    fig = Figure(figsize=FIGSIZE)
+    ax = fig.subplots()
     image = ax.imshow(np.ma.masked_invalid(shown), cmap=cmap, norm=norm, aspect="auto")
     for i in range(shown.shape[0]):
         for j in range(shown.shape[1]):
@@ -224,7 +224,6 @@ def plot(data: HeatmapData, path: Path, title: str) -> Path:
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(path, dpi=DPI)
-    plt.close(fig)
     return path
 
 

@@ -1,8 +1,12 @@
 """Build data/labels/<service_date>.parquet (the arrivals table) from the logged polls.
 
 Run from the repo root: python scripts/build_labels.py --start YYYY-MM-DD --end YYYY-MM-DD
-Reads data/parsed/, data/raw/<date>/SOURCE.txt and data/static/ (no network). Prints a cleaning
-table per service date and the vehicle-position cross-check.
+Reads data/parsed/, data/raw/<date>/SOURCE.txt and data/static/ (no network) and writes
+data/labels/. Prints a cleaning table per service date and the vehicle-position cross-check.
+
+--data-root DIR reads DIR/parsed, DIR/raw and DIR/static and writes DIR/labels instead, for
+example the copy made by scripts/pull_data.ps1:
+    python scripts/build_labels.py --start 2026-11-13 --end 2026-11-13 --data-root DIR
 """
 
 from __future__ import annotations
@@ -45,14 +49,35 @@ def format_report(report: DayReport) -> str:
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    """Parse --start and --end (inclusive service dates)."""
+    """Parse --start and --end (inclusive service dates) and the optional --data-root."""
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--start", type=date.fromisoformat, required=True, help="YYYY-MM-DD")
     parser.add_argument("--end", type=date.fromisoformat, required=True, help="YYYY-MM-DD")
+    parser.add_argument(
+        "--data-root",
+        type=Path,
+        default=None,
+        help="folder holding parsed/, raw/ and static/; labels go to <data-root>/labels "
+        "(default: the repo's data/ folders from configs/routes.yaml)",
+    )
     args = parser.parse_args(argv)
     if args.end < args.start:
         parser.error("--end is before --start")
     return args
+
+
+def data_dirs(paths: dict, root: Path, data_root: Path | None = None) -> dict[str, Path]:
+    """Return the parsed, raw, static and labels folders as build_day keyword arguments.
+
+    Without data_root they are the configured paths under the repo root (data/parsed, ...).
+    With data_root each one is data_root/<last part of the configured path>, e.g.
+    data_root/parsed, matching the layout scripts/pull_data.ps1 creates.
+    """
+    configured = {key: Path(paths[key]) for key in ("parsed_dir", "raw_dir", "static_dir")}
+    configured["labels_dir"] = Path(paths.get("labels_dir", "data/labels"))
+    if data_root is None:
+        return {key: root / path for key, path in configured.items()}
+    return {key: Path(data_root) / path.name for key, path in configured.items()}
 
 
 def main(argv: list[str] | None = None, root: Path | None = None) -> int:
@@ -60,10 +85,7 @@ def main(argv: list[str] | None = None, root: Path | None = None) -> int:
     args = parse_args(argv)
     logging.basicConfig(level=logging.WARNING, format="%(levelname)s %(message)s")
     root = root or poll.find_repo_root()
-    paths = poll.load_config(root)["paths"]
-    dirs = {key: root / paths[key] for key in ("parsed_dir", "raw_dir", "static_dir")} | {
-        "labels_dir": root / paths.get("labels_dir", "data/labels")
-    }
+    dirs = data_dirs(poll.load_config(root)["paths"], root, args.data_root)
     status, all_diffs = 0, []
     day = args.start
     while day <= args.end:

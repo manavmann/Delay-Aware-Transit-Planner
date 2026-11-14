@@ -12,7 +12,10 @@ Rows are removed by these rules, in this order, and each count is reported:
                         trip_id and stop_id, unless that stop is also listed with a sequence)
   unknown_trip          trip_id not in the static schedule
   unknown_stop_sequence stop_sequence not in stop_times.txt for that trip
-  canceled_or_skipped   stop (or whole trip) CANCELED or SKIPPED in its last listing
+  trip_origin           the trip's first scheduled stop (lowest stop_sequence in stop_times.txt):
+                        before departure the feed repeats the schedule there, so about half of
+                        these read exactly 0 s and do not reflect the actual departure
+  canceled_or_skipped  stop (or whole trip) CANCELED or SKIPPED in its last listing
   polling_gap           trip had a gap over 10 min between polls while active (blackout included)
   unresolved            never resolved (e.g. polling stopped), or no usable time at all
   delay_outlier         delay below -600 s or above +3600 s
@@ -58,6 +61,7 @@ RULES = (
     "missing_stop_sequence",
     "unknown_trip",
     "unknown_stop_sequence",
+    "trip_origin",
     "canceled_or_skipped",
     "polling_gap",
     "unresolved",
@@ -282,10 +286,10 @@ def reconstruct(
         poll_ms, windows["first_ms"].to_numpy(), windows["last_ms"].to_numpy()
     )
     events = events.merge(windows, left_on="trip_id", right_index=True, how="left")
+    trip_schedule = schedule[schedule["trip_id"].isin(set(events["trip_id"]))]
+    origin_seq = trip_schedule.groupby("trip_id")["stop_sequence"].min()
     events = events.merge(
-        schedule[schedule["trip_id"].isin(set(events["trip_id"]))].rename(
-            columns={"stop_id": "sched_stop_id", "route_id": "sched_route_id"}
-        ),
+        trip_schedule.rename(columns={"stop_id": "sched_stop_id", "route_id": "sched_route_id"}),
         on=["trip_id", "stop_sequence"],
         how="left",
     )
@@ -316,6 +320,10 @@ def reconstruct(
     rule_masks = {
         "unknown_trip": ~events["trip_id"].isin(known_trips).to_numpy(),
         "unknown_stop_sequence": events["arrival_s"].isna().to_numpy(),
+        "trip_origin": (
+            events["stop_sequence"].to_numpy("float64")
+            == events["trip_id"].map(origin_seq).to_numpy("float64")
+        ),
         "canceled_or_skipped": events["schedule_relationship"].isin(DROPPED_STATUSES).to_numpy(),
         "polling_gap": events["gap"].to_numpy(bool),
         "unresolved": ~(tu_label | vp_label),
