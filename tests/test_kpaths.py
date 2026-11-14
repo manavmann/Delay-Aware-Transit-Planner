@@ -100,18 +100,70 @@ def test_yen_alone_returns_distinct_legs_in_arrival_order():
 
 
 def test_same_route_sequence_triggers_yen_but_ties_keep_penalty():
-    """Two itineraries that only differ by transfer stop make the set weak; Yen's is tried, and
-    as it cannot do better the penalty set is kept."""
+    """Two itineraries on the same routes (2 then 3) but different route-3 trips, transferring
+    at different stops, make the set weak; Yen's is tried, and as it cannot do better the
+    penalty set is kept."""
     stops = {"O": 0.0, "X1": 0.03, "X2": 0.06, "D": 0.1}
     trips = [
         ("P", "2", [("O", "8:00"), ("X1", "8:05"), ("X2", "8:10")]),
-        ("Q", "3", [("X1", "8:07"), ("X2", "8:12"), ("D", "8:20")]),
+        ("Q1", "3", [("X1", "8:07"), ("D", "8:20")]),
+        ("Q2", "3", [("X2", "8:12"), ("D", "8:22")]),
     ]
     g = build(make_feed(stops, trips))
     found = kpaths.k_paths(g, *ends(g), hms("7:58"), k=2)
     assert len(found.paths) == 2 and found.yen_tried and found.method == "penalty"
-    assert {routes_of(g, p) for p in found.paths} == {"2+3"}
+    assert [kpaths.trip_sequence(g, p) for p in found.paths] == [("P", "Q1"), ("P", "Q2")]
     assert kpaths.diversity(g, found.paths) == (1, 2, 2)
+
+
+# SFU -> Metrotown at 08:00: the 145 leaves bay O at 8:08 and reaches the next stop S2 (300 m
+# away, a 5 min 10 s walk) at 8:10, then Production P at 8:29; the train leaves P at 8:35 for
+# Metrotown D. Walking to S2 to catch the same 145 is not a different itinerary. Route 50 is a
+# slow one-seat alternative.
+SFU_STOPS = {"O": 0.0, "S2": 0.0041, "P": 0.06, "D": 0.12}
+SFU_TRIPS = [
+    ("T145", "145", [("O", "8:08"), ("S2", "8:10"), ("P", "8:29")]),
+    ("EXPO", "999", [("P", "8:35"), ("D", "8:58")]),
+    ("T50", "50", [("O", "8:04"), ("D", "9:20")]),
+]
+
+
+def sfu_paths():
+    """Return (graph, path boarding the 145 at O, path walking to S2 to board the same 145)."""
+    g = build(make_feed(SFU_STOPS, SFU_TRIPS))
+    origin, goal = ends(g)
+    direct = astar.find_path(g, origin, goal, hms("8:00"))
+    first_node = g.first_node_at(origin[0], hms("8:00"))
+    no_boarding_at_o = {(astar.START, ("start", first_node))}
+    walked = astar.find_path(g, origin, goal, hms("8:00"), banned=no_boarding_at_o)
+    return g, direct, walked
+
+
+def test_walking_one_stop_to_board_the_same_trip_is_a_duplicate():
+    """Same trips (145, then the train) but a different boarding stop: rejected as a repeat,
+    and the version without the walk is the one kept."""
+    g, direct, walked = sfu_paths()
+    assert walked.steps[0][0] == "walk" and g.stop_ids[walked.steps[0][4]] == "S2"
+    assert kpaths.trip_sequence(g, walked) == kpaths.trip_sequence(g, direct) == ("T145", "EXPO")
+    assert kpaths.leg_signature(g, walked) != kpaths.leg_signature(g, direct)
+    assert walked.arrival == direct.arrival and walked.tiebreak[1] > direct.tiebreak[1]
+    assert kpaths.same_itinerary(g, walked, direct)
+    kept = [direct]
+    assert not kpaths.add_distinct(g, kept, walked) and kept == [direct]
+    kept = [walked]
+    assert not kpaths.add_distinct(g, kept, direct) and kept == [direct]  # less walking wins
+
+
+def test_penalty_search_does_not_return_the_walk_to_the_same_bus():
+    """End to end: the penalised search does find the walk variant, but it is not kept."""
+    g, direct, walked = sfu_paths()
+    paths, searches = kpaths.k_paths_penalty(g, *ends(g), hms("8:00"), k=3)
+    assert [kpaths.trip_sequence(g, p) for p in paths] == [("T145", "EXPO"), ("T50",)]
+    assert all(step[0] == "ride" for p in paths for step in p.steps)
+    assert searches > len(paths)
+    yen = kpaths.k_paths_yen(g, *ends(g), hms("8:00"), k=3)
+    assert [kpaths.trip_sequence(g, p) for p in yen] == [("T145", "EXPO"), ("T50",)]
+    assert kpaths.diversity(g, [direct, walked]) == (1, 2, 1)
 
 
 def test_single_route_gives_one_itinerary_within_the_search_cap():

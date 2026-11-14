@@ -5,8 +5,11 @@ Penalty method (k_paths_penalty):
   2. Multiply the cost of every ride edge on the same route segment (route, from stop, to stop)
      as that path's rides by `penalty` (default 1.5). The whole segment is penalised, not only
      the trip that was used, so the next search does not just take the same route one bus later.
-  3. Run A* again; keep the result only if its ride legs, as (route, board stop, alight stop),
-     differ from every path already kept. Its segments are penalised again either way.
+  3. Run A* again; keep the result only if it is a new itinerary (same_itinerary): it must not
+     ride the same sequence of trips as a kept path (even boarding or alighting elsewhere), nor
+     repeat a kept path's (route, board stop, alight stop) legs. A repeat that arrives earlier,
+     or as early with less walking, replaces the kept version. Its segments are penalised again
+     either way.
   4. Stop at k kept paths or after max_searches searches.
 
 Penalty factors are >= 1, so they only ever raise costs: the penalised cost of any path is at
@@ -71,16 +74,64 @@ def leg_signature(graph: Graph, path: Path) -> tuple:
     )
 
 
+def trip_sequence(graph: Graph, path: Path) -> tuple:
+    """Return the trip_ids ridden, in order (board and alight stops do not matter)."""
+    return tuple(graph.trip_ids[trip] for kind, trip, *_ in to_legs(path.steps) if kind == "ride")
+
+
 def route_sequence(graph: Graph, path: Path) -> tuple:
     """Return the routes ridden, in order."""
     return tuple(route for route, _, _ in leg_signature(graph, path))
 
 
+def same_itinerary(graph: Graph, p: Path, q: Path) -> bool:
+    """True if two paths count as the same itinerary.
+
+    They are the same if they ride the same sequence of trips, even when they board or alight at
+    different stops (e.g. walking to catch the same bus one stop later), or if their ride legs
+    match as (route, board stop, alight stop) (the same route one bus later).
+    """
+    return trip_sequence(graph, p) == trip_sequence(graph, q) or leg_signature(
+        graph, p
+    ) == leg_signature(graph, q)
+
+
+def _preferred(p: Path, q: Path) -> bool:
+    """True if p beats q as the representative of one itinerary: earlier, then less walking."""
+    return (p.arrival, p.tiebreak[1]) < (q.arrival, q.tiebreak[1])
+
+
+def add_distinct(graph: Graph, kept: list[Path], path: Path) -> bool:
+    """Add path to kept unless it repeats a kept itinerary; return True if it was new.
+
+    A repeat that arrives earlier (or as early with less walking) than every kept path it
+    matches replaces them, so each itinerary keeps its best version.
+    """
+    matches = [i for i, q in enumerate(kept) if same_itinerary(graph, path, q)]
+    if not matches:
+        kept.append(path)
+        return True
+    if all(_preferred(path, kept[i]) for i in matches):
+        for i in reversed(matches):
+            del kept[i]
+        kept.append(path)
+    return False
+
+
+def distinct(graph: Graph, paths: list[Path]) -> list[Path]:
+    """Return the distinct itineraries among paths (best version of each), sorted by arrival."""
+    kept: list[Path] = []
+    for path in paths:
+        add_distinct(graph, kept, path)
+    return _sort(kept)
+
+
 def diversity(graph: Graph, paths: list[Path]) -> tuple[int, int, int]:
-    """Return (distinct route sequences, distinct routes used, paths): higher is more diverse."""
+    """Return (distinct route sequences, distinct routes used, distinct itineraries): higher is
+    more diverse. Itineraries are distinct by same_itinerary."""
     sequences = {route_sequence(graph, p) for p in paths}
     routes = {route for seq in sequences for route in seq}
-    return len(sequences), len(routes), len(paths)
+    return len(sequences), len(routes), len(distinct(graph, paths))
 
 
 def segment_keys(graph: Graph) -> np.ndarray:
@@ -121,16 +172,11 @@ def k_paths_penalty(
     segment_factor: dict[int, float] = {}
     edge_factor: dict[int, float] = {}
     kept: list[Path] = []
-    seen: set[tuple] = set()
     searches = 0
     while len(kept) < k and searches < max_searches:
         path = find_path(graph, origins, goals, depart_s, ride_factor=edge_factor)
         searches += 1
-        signature = leg_signature(graph, path)
-        duplicate = signature in seen
-        if not duplicate:
-            kept.append(path)
-            seen.add(signature)
+        duplicate = not add_distinct(graph, kept, path)
         used = {int(segments[key[1]]) for key, _ in path.trans if key[0] == "ride"}
         if duplicate and (penalty == 1 or not used):
             break  # the next search would return the same path again
@@ -173,8 +219,9 @@ def k_paths_yen(
 ) -> list[Path]:
     """Return up to k paths with distinct ride legs from Yen's k-shortest paths (true times).
 
-    Yen's generates paths in order of arrival time; ones whose legs repeat an earlier path are
-    generated (they are needed to continue) but not returned. It stops after max_paths paths or
+    Yen's generates paths in order of arrival time; ones that repeat an earlier itinerary
+    (same_itinerary) are generated (they are needed to continue) but only the best version of
+    each itinerary is returned. It stops after max_paths paths or
     max_spurs spur searches, whichever comes first.
     """
     first = find_path(graph, origins, goals, depart_s)
@@ -184,7 +231,7 @@ def k_paths_yen(
     tie = count()
     spurs = 0
     while len(accepted) < max_paths and spurs < max_spurs:
-        if len({leg_signature(graph, p) for p in accepted}) >= k:
+        if len(distinct(graph, accepted)) >= k:
             break
         prev = accepted[-1]
         for i in _spur_points(prev):
@@ -217,13 +264,7 @@ def k_paths_yen(
         if not candidates:
             break
         accepted.append(heapq.heappop(candidates)[3])
-    distinct, seen = [], set()
-    for path in _sort(accepted):
-        signature = leg_signature(graph, path)
-        if signature not in seen:
-            seen.add(signature)
-            distinct.append(path)
-    return distinct[:k]
+    return distinct(graph, accepted)[:k]
 
 
 def k_paths(

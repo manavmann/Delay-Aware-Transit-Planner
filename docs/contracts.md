@@ -145,9 +145,10 @@ The models are built by `scripts/train_quantile.py`, which writes
 
 A JSON **list of up to k itineraries** (default k = 5), sorted by arrival time (expected arrival
 in median mode), each in the format below. Produced by `transit.planner.kpaths.plan_k` and
-printed by `scripts/plan_trip.py`. The itineraries differ in their ride legs: no two have the
-same sequence of (route, board stop, alight stop). Fewer than k come back when the network does
-not offer k different ways. `transit.planner.astar.plan` still returns the single fastest
+printed by `scripts/plan_trip.py`. No two itineraries ride the same sequence of trip_ids (even
+if they board or alight at different stops), and no two have the same sequence of (route, board
+stop, alight stop) legs; of two such repeats the earlier-arriving one is kept, then the one with
+less walking. Fewer than k come back when the network does not offer k different ways. `transit.planner.astar.plan` still returns the single fastest
 itinerary in the same format.
 
 `--cost schedule` (default) plans on scheduled times. `--cost median` plans on expected times:
