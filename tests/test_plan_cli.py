@@ -81,6 +81,26 @@ def test_plan_trip_drops_same_arrival_dominated_itineraries(monkeypatch, capsys,
     assert itineraries[0]["legs"][-1]["scheduled_arrival"][11:16] == "08:58"
 
 
+def test_plan_trip_data_root_reads_static_and_models_there(tmp_path, monkeypatch, capsys):
+    """--data-root points the static GTFS lookup at DIR/static and the model search at
+    DIR/models; without it the repo's data/ folder is used."""
+    seen = []
+    g = build(make_feed(STOPS, FIVE_WAYS))
+
+    def fake_load(cfg, root, day):
+        seen.append(Path(root) / cfg["paths"]["static_dir"])
+        return g, True
+
+    monkeypatch.setattr(plan_trip, "load_graph", fake_load)
+    assert plan_trip.main(ARGS + ["--data-root", str(tmp_path)]) == 0
+    assert plan_trip.main(ARGS) == 0
+    assert seen == [tmp_path.resolve() / "static", REPO / "data" / "static"]
+    capsys.readouterr()
+    assert plan_trip.main(ARGS + ["--data-root", str(tmp_path), "--cost", "median"]) == 1
+    err = " ".join(capsys.readouterr().err.split())
+    assert "needs a trained quantile model" in err and str(tmp_path / "models") in err
+
+
 def test_plan_trip_unknown_stop_exits_1(tiny_graph, capsys):
     """An unknown stop_code prints the error and exits 1."""
     assert plan_trip.main(["--from", "99999", "--to", "10003", "--date", "2026-11-13"]) == 1

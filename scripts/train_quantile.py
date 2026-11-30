@@ -138,7 +138,15 @@ def format_results(days, n_fit, n_score, model, desc, intervals, pinball, maes) 
     """Return the printed report."""
     lines = days.header_lines(n_fit, n_score)
     a = model.adjustments
+    iterations = ", ".join(
+        f"{column} {model.models.models[alpha].best_iteration}"
+        + ("*" if model.models.models[alpha].hit_cap else "")
+        for alpha, column in zip(QUANTILES, QUANTILE_COLUMNS, strict=True)
+    )
+    capped = any(m.hit_cap for m in model.models.models.values())
     lines += [
+        f"  best iteration (of at most {lgbm.NUM_BOOST_ROUND}): {iterations}"
+        + ("  (* CAP REACHED: early stopping did not trigger)" if capped else ""),
         f"  calibrate on {desc}: {model.n_calibration:,} rows",
         f"  conformal adjustment: 90% interval {a['90%']:+.1f} s, 50% interval {a['50%']:+.1f} s"
         " (added to each end)",

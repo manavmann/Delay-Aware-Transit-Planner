@@ -203,11 +203,11 @@ def test_save_and_load_round_trip(calibrated, tmp_path):
 
 # --- scripts/train_quantile.py: calibration never reads test or held_out_test -----------------
 
-M1_TRAIN = [date(2026, 10, 20), date(2026, 10, 21)]
-M1_TEST = date(2026, 10, 25)
-FINAL_TRAIN = [date(2026, 10, 20), date(2026, 10, 21)]
-CALIBRATION = date(2026, 11, 10)
-HELD_OUT = date(2026, 11, 16)
+M1_TRAIN = [date(2026, 11, 17), date(2026, 11, 18)]
+M1_TEST = date(2026, 11, 24)
+FINAL_TRAIN = [date(2026, 11, 17), date(2026, 11, 18)]
+CALIBRATION = date(2026, 11, 24)
+HELD_OUT = date(2026, 11, 27)
 
 
 def touch_labels(root: Path, *days: date) -> None:
@@ -309,6 +309,7 @@ def test_report_lists_coverage_pinball_and_mae(tmp_path, monkeypatch, capsys):
     spy(monkeypatch)
     assert run(tmp_path, "--split", "milestone1") == 0
     out = capsys.readouterr().out
+    assert "best iteration (of at most 3000): q05 " in out
     for text in ("coverage before", "width before (s)", "pinball before (s)", "q05", "q95"):
         assert text in out
     for text in ("median quantile model (q50)", "historical average", "LightGBM point (L1)"):

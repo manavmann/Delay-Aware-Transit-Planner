@@ -7,6 +7,8 @@ Run from the repo root:
 Stops are given by stop_code (the 5-digit number on the stop sign). By default every bay and
 platform of the origin and destination hubs counts (same name before " @ "); --exact-stop turns
 that off. Uses the newest static GTFS saved in data/static/ on or before the date. No API calls.
+--data-root DIR reads DIR/static (and DIR/models for --cost median) instead of the repo's data/
+folder, e.g. the copy made by scripts/pull_data.ps1. The graph cache stays in the repo.
 
 Prints a JSON list of planner-contract itineraries (docs/contracts.md), sorted by arrival, then a
 short summary of each and which search method produced them (penalty or Yen's). An itinerary
@@ -16,7 +18,7 @@ of either) is left out; --keep-dominated keeps it.
 --cost schedule (default) plans on scheduled times. --cost median shifts every bus arrival and
 departure by the delay model's predicted median (q50) and plans on those expected times; the
 legs then also carry expected_departure and expected_arrival. It needs a trained quantile model:
---model PATH, or the newest data/models/quantile_*.json. Without one it stops with an error.
+--model PATH, or the newest <data root>/models/quantile_*.json. Without one it stops with an error.
 """
 
 from __future__ import annotations
@@ -100,6 +102,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--model", type=Path, default=None, help="quantile model JSON for --cost median"
     )
     parser.add_argument(
+        "--data-root",
+        type=Path,
+        default=None,
+        help="folder holding static/ (and models/); default: the repo's data/ folder",
+    )
+    parser.add_argument(
         "--keep-dominated",
         action="store_true",
         help="also keep itineraries another one, arriving at the same time, beats on transfers "
@@ -118,6 +126,9 @@ def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     root = find_repo_root()
     cfg = load_config(root)
+    data_root = args.data_root or root / "data"
+    if args.data_root is not None:
+        cfg["paths"]["static_dir"] = str(Path(args.data_root).resolve() / "static")
     tz = ZoneInfo(cfg["planner"]["timezone"])
     service_date = args.date or next_weekday(datetime.now(tz).date())
     started = time.perf_counter()
@@ -127,7 +138,7 @@ def main(argv: list[str] | None = None) -> int:
             # Imported here so schedule mode never loads the delay-model stack.
             from transit.planner import delays
 
-            model_path = delays.find_model(root / "data" / "models", args.model)
+            model_path = delays.find_model(data_root / "models", args.model)
             median = delays.load_median_graph(cfg, root, service_date, model_path)
             graph, cached, scheduled_times = median.graph, False, median.scheduled_times
         else:

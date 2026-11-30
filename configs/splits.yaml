@@ -1,15 +1,14 @@
 # Window dates are fixed once chosen; never tune on a test window.
-# NOTE: these dates are placeholders until the data source and date range are settled.
-# When they are re-based, change them once, deliberately, and record the change in this comment.
+# Re-based 2026-11-29 to the real collection period (logging began 2026-11-12; 2026-11-13 is a partial first day and is excluded). Fixed from here on; never tune on held_out_test.
 
 milestone1:
-  train: { start: 2026-10-11, end: 2026-10-24 }
-  test: { start: 2026-10-25, end: 2026-10-31 }
+  train: { start: 2026-11-14, end: 2026-11-23 }
+  test: { start: 2026-11-24, end: 2026-11-25 }
 
 final:
-  train: { start: 2026-10-11, end: 2026-11-07 }
-  calibration: { start: 2026-11-08, end: 2026-11-14 }
-  held_out_test: { start: 2026-11-15, end: 2026-11-21 }
+  train: { start: 2026-11-14, end: 2026-11-23 }
+  calibration: { start: 2026-11-24, end: 2026-11-25 }
+  held_out_test: { start: 2026-11-26, end: 2026-11-28 }
 
 # PIPELINE TEST ONLY. This split checks that features and the baseline run end to end on the
 # first data we have. Never report its numbers and never tune anything on it. Its dates are not

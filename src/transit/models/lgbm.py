@@ -26,7 +26,7 @@ from transit.features.build import FEATURE_COLUMNS, TARGET, assert_no_live_input
 
 SEED = 310
 CATEGORICAL = ("route_id", "stop_id")
-NUM_BOOST_ROUND = 500
+NUM_BOOST_ROUND = 3000
 EARLY_STOPPING_ROUNDS = 50
 VALID_FRACTION = 0.2
 PARAMS = {
@@ -89,6 +89,11 @@ class PointModel:
     n_valid: int
     params: dict = field(default_factory=dict)
 
+    @property
+    def hit_cap(self) -> bool:
+        """True when training ran to NUM_BOOST_ROUND without early stopping triggering."""
+        return self.best_iteration >= NUM_BOOST_ROUND
+
     def predict(self, features: pd.DataFrame) -> np.ndarray:
         """Return predicted delay_s for each row of a features table."""
         x = to_model_frame(features, self.categories)
@@ -107,6 +112,7 @@ class PointModel:
             "num_boost_round_max": NUM_BOOST_ROUND,
             "early_stopping_rounds": EARLY_STOPPING_ROUNDS,
             "best_iteration": self.best_iteration,
+            "hit_cap": self.hit_cap,
             "early_stopping_data": self.early_stopping,
             "n_fit_rows": self.n_fit,
             "n_early_stopping_rows": self.n_valid,

@@ -16,8 +16,16 @@ Rows are removed by these rules, in this order, and each count is reported:
                         before departure the feed repeats the schedule there, so about half of
                         these read exactly 0 s and do not reflect the actual departure
   canceled_or_skipped  stop (or whole trip) CANCELED or SKIPPED in its last listing
-  polling_gap           trip had a gap over 10 min between polls while active (blackout included)
+  polling_gap           a gap over 10 min between polls overlaps the trip's active window: its
+                        scheduled start minus 10 min to its scheduled end plus 30 min (the
+                        01:00-05:00 blackout counts only if it falls inside that window)
   unresolved            never resolved (e.g. polling stopped), or no usable time at all
+
+A stop is resolved by trip_updates when a later poll no longer lists it and either that poll came
+within 10 min of its last listing or its last listed arrival time had already passed. A trip the
+feed keeps listing after it finished (common in the evening, often until the last poll before the
+blackout) therefore keeps its labels, while a stop still upcoming when polling stopped stays
+unresolved.
   delay_outlier         delay below -600 s or above +3600 s
 
 Poll times come from the trip_updates part files only: the logger writes no part for a feed whose
@@ -53,6 +61,10 @@ VANCOUVER = ZoneInfo("America/Vancouver")
 MAX_GAP_S = 600
 MIN_DELAY_S = -600
 MAX_DELAY_S = 3600
+# A trip counts as active (for polling_gap) from this long before its first scheduled arrival
+# to this long after its last one.
+ACTIVE_BEFORE_S = 600
+ACTIVE_AFTER_S = 1800
 # Vehicle positions for a trip_id are only used this close to the trip's trip_updates window,
 # so the same trip_id on another service date is never mixed in.
 VP_WINDOW_S = 3600
@@ -175,16 +187,25 @@ def _strings(values) -> pa.Array:
     return pa.array(pd.Series(values, dtype=object).to_numpy(), pa.string(), from_pandas=True)
 
 
-def _gap_flags(poll_ms: np.ndarray, first_ms: np.ndarray, last_ms: np.ndarray) -> np.ndarray:
-    """True per trip when polls had a gap over MAX_GAP_S between first seen and the next poll
-    after last seen (the poll that shows the trip gone)."""
+def _gap_flags(poll_ms: np.ndarray, start_ms: np.ndarray, end_ms: np.ndarray) -> np.ndarray:
+    """True per trip when a gap over MAX_GAP_S between consecutive polls overlaps the trip's
+    active window [start_ms, end_ms] (NaN windows are never flagged)."""
+    flags = np.zeros(len(start_ms), dtype=bool)
     if len(poll_ms) < 2:
-        return np.zeros(len(first_ms), dtype=bool)
-    big = np.diff(poll_ms) > MAX_GAP_S * 1000
-    cum = np.concatenate([[0], np.cumsum(big)])
-    i0 = np.searchsorted(poll_ms, first_ms)
-    i1 = np.minimum(np.searchsorted(poll_ms, last_ms) + 1, len(poll_ms) - 1)
-    return cum[i1] - cum[i0] > 0
+        return flags
+    big = np.flatnonzero(np.diff(poll_ms) > MAX_GAP_S * 1000)
+    if len(big) == 0:
+        return flags
+    gap_start, gap_end = poll_ms[big], poll_ms[big + 1]
+    ok = ~(np.isnan(start_ms) | np.isnan(end_ms))
+    # Gaps are sorted and disjoint: the first gap ending after the window starts is the only one
+    # that can overlap it.
+    i = np.searchsorted(gap_end, start_ms[ok], side="right")
+    inside = i < len(gap_end)
+    hit = np.zeros(ok.sum(), dtype=bool)
+    hit[inside] = gap_start[i[inside]] < end_ms[ok][inside]
+    flags[ok] = hit
+    return flags
 
 
 def _vehicle_arrivals(events: pd.DataFrame, vp: pd.DataFrame) -> tuple[np.ndarray, ...]:
@@ -282,12 +303,16 @@ def reconstruct(
         return ARRIVALS_SCHEMA.empty_table(), report
 
     windows = tu.groupby("trip_id")["poll_time_utc"].agg(first_ms="min", last_ms="max")
-    windows["gap"] = _gap_flags(
-        poll_ms, windows["first_ms"].to_numpy(), windows["last_ms"].to_numpy()
-    )
-    events = events.merge(windows, left_on="trip_id", right_index=True, how="left")
     trip_schedule = schedule[schedule["trip_id"].isin(set(events["trip_id"]))]
     origin_seq = trip_schedule.groupby("trip_id")["stop_sequence"].min()
+    span = trip_schedule.groupby("trip_id")["arrival_s"].agg(["min", "max"]).reindex(windows.index)
+    day_ms = service_day_start_ms(service_date)
+    windows["gap"] = _gap_flags(
+        poll_ms,
+        (day_ms + (span["min"].to_numpy("float64") - ACTIVE_BEFORE_S) * 1000),
+        (day_ms + (span["max"].to_numpy("float64") + ACTIVE_AFTER_S) * 1000),
+    )
+    events = events.merge(windows, left_on="trip_id", right_index=True, how="left")
     events = events.merge(
         trip_schedule.rename(columns={"stop_id": "sched_stop_id", "route_id": "sched_route_id"}),
         on=["trip_id", "stop_sequence"],
@@ -307,8 +332,13 @@ def reconstruct(
 
     last_poll = events["poll_time_utc"].to_numpy("float64")
     predicted = events["predicted_arrival_utc"].to_numpy("float64")
-    later_poll = np.searchsorted(poll_ms, last_poll, side="right") < len(poll_ms)
-    resolved = later_poll | ~np.isnan(vp_arrival)
+    later = np.searchsorted(poll_ms, last_poll, side="right")
+    next_poll = poll_ms[np.minimum(later, len(poll_ms) - 1)]
+    # The drop-out was seen promptly, or the stop was already in the past at its last listing.
+    seen_gone = (later < len(poll_ms)) & (
+        (next_poll - last_poll <= MAX_GAP_S * 1000) | (predicted <= last_poll)
+    )
+    resolved = seen_gone | ~np.isnan(vp_arrival)
     tu_label = resolved & ~np.isnan(predicted)
     vp_label = ~tu_label & ~np.isnan(stopped)
     observed = np.where(tu_label, predicted, np.where(vp_label, stopped, np.nan))

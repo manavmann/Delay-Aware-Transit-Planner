@@ -93,12 +93,12 @@ def vp(poll, trip, seq, status, timestamp=None):
     }
 
 
-def run(tu_rows, vp_rows=(), sources=None):
+def run(tu_rows, vp_rows=(), sources=None, schedule=SCHEDULE):
     """Reconstruct DAY from row lists; return (rows as dicts keyed by (trip, seq), report)."""
     table, report = rc.reconstruct(
         pa.Table.from_pylist(list(tu_rows), schema=TRIP_UPDATE_SCHEMA),
         pa.Table.from_pylist(list(vp_rows), schema=VEHICLE_POSITION_SCHEMA),
-        SCHEDULE,
+        schedule,
         DAY,
         sources,
     )
@@ -214,8 +214,9 @@ def test_polling_gap_while_active_drops_the_whole_trip():
     assert report_gap.removed["polling_gap"] == 3 and report_gap.final == 0
 
 
-def test_blackout_counts_as_a_polling_gap():
-    """A trip still listed at the last poll before 01:00 and gone at 05:00 is dropped."""
+def test_blackout_inside_the_active_window_counts_as_a_polling_gap():
+    """T2 is scheduled until 00:55, so its active window runs to 01:25: the 01:00-05:00
+    blackout falls inside it and the trip is dropped."""
     rows_in = [
         filler(local(24, 47, 30)),
         tu(local(24, 47, 30), "T2", 2, local(24, 50)),
@@ -223,6 +224,84 @@ def test_blackout_counts_as_a_polling_gap():
     ]
     rows, report = run(rows_in)
     assert not rows and report.removed["polling_gap"] == 1
+
+
+# T3 runs 23:00 (origin) to 23:30, so its active window is 22:50 to 24:00.
+EVENING = pd.concat(
+    [
+        SCHEDULE,
+        pd.DataFrame(
+            {
+                "trip_id": ["T3"] * 4,
+                "stop_sequence": [0, 1, 2, 3],
+                "stop_id": ["E0", "E1", "E2", "E3"],
+                "arrival_s": [23 * 3600, 23 * 3600 + 600, 23 * 3600 + 1200, 23 * 3600 + 1800],
+                "route_id": ["R3"] * 4,
+            }
+        ),
+    ],
+    ignore_index=True,
+)
+
+
+def evening_polls(skip=lambda poll: False):
+    """Polls every 150 s from 22:55 to 00:57:30, then 05:00. Each T3 stop is predicted 1 min
+    late and drops out after it; the last stop stays listed (already past) until 00:57:30."""
+    rows, poll = [], local(22, 55)
+    while poll <= local(24, 57, 30):
+        if not skip(poll):
+            rows.append(filler(poll))
+            for seq, minute in ((1, 11), (2, 21)):
+                if poll < local(23, minute):
+                    rows.append(tu(poll, "T3", seq, local(23, minute)))
+            rows.append(tu(poll, "T3", 3, local(23, 31)))  # still listed after the trip ends
+        poll += timedelta(seconds=150)
+    rows.append(filler(local(29, 0)))
+    return rows
+
+
+def test_evening_trip_listed_until_the_blackout_keeps_its_labels():
+    """T3 ends at 23:30 but is listed until 00:57:30; the blackout is after its active window,
+    so every stop keeps its label (the last one too: its arrival had passed when last listed)."""
+    rows, report = run(evening_polls(), schedule=EVENING)
+    assert report.removed["polling_gap"] == 0 and report.removed["unresolved"] == 0
+    assert {seq: rows[("T3", seq)]["delay_s"] for seq in (1, 2, 3)} == {1: 60, 2: 60, 3: 60}
+
+
+def test_real_gap_in_the_middle_of_a_trip_still_drops_it():
+    """A 20 min gap (23:12:30 to 23:32:30) while T3 is running removes all its stops."""
+    gap = evening_polls(skip=lambda poll: local(23, 12, 30) < poll < local(23, 32, 30))
+    rows, report = run(gap, schedule=EVENING)
+    assert not any(trip == "T3" for trip, _ in rows)
+    assert report.removed["polling_gap"] == 3
+
+
+def test_gap_outside_the_active_window_does_not_drop_the_trip():
+    """A 20 min gap from 00:05 to 00:25 is after T3's window (ends 24:00)."""
+    gap = evening_polls(skip=lambda poll: local(24, 5) < poll < local(24, 25))
+    rows, report = run(gap, schedule=EVENING)
+    assert report.removed["polling_gap"] == 0
+    assert {("T3", 1), ("T3", 2), ("T3", 3)} <= rows.keys()
+
+
+def test_stop_still_upcoming_when_polling_stops_is_unresolved_not_a_gap():
+    """T3 running very late: stop 3 is predicted for 01:20 at the last poll before the
+    blackout. The blackout is outside T3's window, so no polling_gap, but the 05:00 poll comes
+    hours later and the arrival had not happened yet: stop 3 is unresolved."""
+    rows_in = [r for r in evening_polls() if not (r["trip_id"] == "T3" and r["stop_sequence"] == 3)]
+    rows_in += [tu(poll, "T3", 3, local(25, 20)) for poll in (local(24, 55), local(24, 57, 30))]
+    rows, report = run(rows_in, schedule=EVENING)
+    assert report.removed["polling_gap"] == 0 and report.removed["unresolved"] == 1
+    assert ("T3", 3) not in rows and {("T3", 1), ("T3", 2)} <= rows.keys()
+
+
+def test_gap_flags_use_the_active_window():
+    """Unit check: a gap counts only if it overlaps [start, end]; NaN windows are never flagged."""
+    polls = np.array([0.0, 100.0, 200.0, 2_000_000.0, 2_000_100.0])  # one gap 200 -> 2e6 ms
+    starts = np.array([0.0, 1_000.0, 2_000_050.0, np.nan])
+    ends = np.array([150.0, 1_500.0, 2_000_090.0, np.nan])
+    assert rc._gap_flags(polls, starts, ends).tolist() == [False, True, False, False]
+    assert rc._gap_flags(np.array([0.0]), starts, ends).tolist() == [False] * 4
 
 
 def test_outlier_delays_are_dropped():
