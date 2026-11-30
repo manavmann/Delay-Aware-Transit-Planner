@@ -7,7 +7,7 @@ import sys
 from pathlib import Path
 
 import pytest
-from planner_feeds import FIVE_WAYS, STOPS, build, hms, make_feed
+from planner_feeds import FIVE_WAYS, METRO_STOPS, METRO_TRIPS, STOPS, build, hms, make_feed
 
 REPO = Path(__file__).resolve().parents[1]
 
@@ -62,6 +62,23 @@ def test_plan_trip_k_limits_the_list(tiny_graph, capsys):
     assert plan_trip.main(ARGS + ["--k", "2"]) == 0
     itineraries = printed_json(capsys.readouterr().out)
     assert [it["legs"][0]["route_short_name"] for it in itineraries] == ["1", "2"]
+
+
+METRO_ARGS = ["--from", "10000", "--to", "10006", "--date", "2026-11-13", "--time", "08:00"]
+
+
+@pytest.mark.parametrize(
+    ("flags", "transfers"), [([], [1, 1, 0]), (["--keep-dominated"], [1, 2, 1])]
+)
+def test_plan_trip_drops_same_arrival_dominated_itineraries(monkeypatch, capsys, flags, transfers):
+    """SFU -> Metrotown at 08:00: by default the 2-transfer itinerary that also arrives 8:58 is
+    left out; --keep-dominated keeps it."""
+    g = build(make_feed(METRO_STOPS, METRO_TRIPS))
+    monkeypatch.setattr(plan_trip, "load_graph", lambda cfg, root, day: (g, True))
+    assert plan_trip.main(METRO_ARGS + ["--exact-stop", "--k", "3"] + flags) == 0
+    itineraries = printed_json(capsys.readouterr().out)
+    assert [it["n_transfers"] for it in itineraries] == transfers
+    assert itineraries[0]["legs"][-1]["scheduled_arrival"][11:16] == "08:58"
 
 
 def test_plan_trip_unknown_stop_exits_1(tiny_graph, capsys):

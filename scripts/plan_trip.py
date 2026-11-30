@@ -9,7 +9,9 @@ platform of the origin and destination hubs counts (same name before " @ "); --e
 that off. Uses the newest static GTFS saved in data/static/ on or before the date. No API calls.
 
 Prints a JSON list of planner-contract itineraries (docs/contracts.md), sorted by arrival, then a
-short summary of each and which search method produced them (penalty or Yen's).
+short summary of each and which search method produced them (penalty or Yen's). An itinerary
+that arrives at the same time as another but with more transfers or more walking (and no less
+of either) is left out; --keep-dominated keeps it.
 
 --cost schedule (default) plans on scheduled times. --cost median shifts every bus arrival and
 departure by the delay model's predicted median (q50) and plans on those expected times; the
@@ -97,6 +99,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--model", type=Path, default=None, help="quantile model JSON for --cost median"
     )
+    parser.add_argument(
+        "--keep-dominated",
+        action="store_true",
+        help="also keep itineraries another one, arriving at the same time, beats on transfers "
+        "and walking",
+    )
     args = parser.parse_args(argv)
     if args.k < 1:
         parser.error("--k must be at least 1")
@@ -139,6 +147,7 @@ def main(argv: list[str] | None = None) -> int:
             tz=tz,
             whole_station=not args.exact_stop,
             scheduled_times=scheduled_times,
+            dominance=not args.keep_dominated,
         )
     except (NoPathError, KeyError) as exc:
         print(exc.args[0] if exc.args else exc, file=sys.stderr)

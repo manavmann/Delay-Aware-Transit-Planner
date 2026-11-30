@@ -148,8 +148,12 @@ in median mode), each in the format below. Produced by `transit.planner.kpaths.p
 printed by `scripts/plan_trip.py`. No two itineraries ride the same sequence of trip_ids (even
 if they board or alight at different stops), and no two have the same sequence of (route, board
 stop, alight stop) legs; of two such repeats the earlier-arriving one is kept, then the one with
-less walking. Fewer than k come back when the network does not offer k different ways. `transit.planner.astar.plan` still returns the single fastest
-itinerary in the same format.
+less walking. Of itineraries arriving at the same time (the same expected time in median mode),
+one with at least as many transfers and at least as much walking as another, and more of either,
+is left out (`plan_k(..., dominance=False)` or `plan_trip.py --keep-dominated` keeps it).
+Itineraries arriving at different times are all kept. Fewer than k come back when the network
+does not offer k different ways.
+`transit.planner.astar.plan` still returns the single fastest itinerary in the same format.
 
 `--cost schedule` (default) plans on scheduled times. `--cost median` plans on expected times:
 every bus arrival and departure shifted by the delay model's predicted median (`q50` from
