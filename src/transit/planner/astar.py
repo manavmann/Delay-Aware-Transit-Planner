@@ -12,6 +12,13 @@ Search states are (node, mode):
 - trip index >= 0: still on that trip because drop-off is not allowed at this stop.
 Boarding needs pickup allowed. Ties on arrival time go to fewer boardings, then less walking.
 
+find_path can also run with ride-edge cost factors (kpaths.py uses them to steer later searches
+away from routes already used) and with banned transitions or a mid-path start state (Yen's
+k-shortest paths). The search then orders states by a cost g that is separate from the clock
+time t: a ride edge adds factor * (its duration), waiting and walking add their duration. With
+every factor >= 1, g is never below the clock time, so the heuristic is still a lower bound on
+the remaining cost and stays consistent.
+
 The output follows the planner contract in docs/contracts.md.
 """
 
@@ -19,6 +26,8 @@ from __future__ import annotations
 
 import heapq
 import math
+from collections.abc import Mapping
+from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone
 from itertools import count
 from zoneinfo import ZoneInfo
@@ -30,7 +39,48 @@ from transit.planner.graph import Graph, haversine_m
 FREE_WALK = -1
 FREE = -2
 GOAL = (-1, FREE)  # pseudo-state: reached a destination stop on foot
+START = (-2, FREE)  # pseudo-state: at the origin before the first move
 NO_TRIP = -1
+
+
+@dataclass
+class Path:
+    """One search result.
+
+    states[0] is START (or the spur start state); trans[i] = (key, step) moves from states[i] to
+    states[i + 1]. key is ("start", node), ("walk", from_stop, to_stop), ("ride", edge) or
+    ("wait",); step is the ride/walk step (see search) or None. info[i] = (clock time, cost g,
+    (boardings, walk seconds), last trip) at states[i], so a search can restart there.
+    """
+
+    states: list[tuple]
+    trans: list[tuple]
+    info: list[tuple]
+
+    @property
+    def steps(self) -> list[tuple]:
+        """Return the ride and walk steps in travel order."""
+        return [step for _, step in self.trans if step is not None]
+
+    @property
+    def keys(self) -> tuple:
+        """Return the transition keys, which identify the path exactly."""
+        return tuple(key for key, _ in self.trans)
+
+    @property
+    def arrival(self) -> int:
+        """Return the clock time at the destination (true, never penalised)."""
+        return int(self.info[-1][0])
+
+    @property
+    def cost(self) -> float:
+        """Return the search cost g at the destination (the arrival time when unpenalised)."""
+        return float(self.info[-1][1])
+
+    @property
+    def tiebreak(self) -> tuple:
+        """Return (boardings, walk seconds) at the destination."""
+        return self.info[-1][2]
 
 
 class NoPathError(Exception):
@@ -64,48 +114,81 @@ def search(
     ("walk", None, from_stop, from_time, to_stop, to_time). With use_heuristic=False this is
     plain Dijkstra (used by the tests to check A*).
     """
+    return find_path(graph, origin_stops, goal_stops, depart_s, use_heuristic=use_heuristic).steps
+
+
+def find_path(
+    graph: Graph,
+    origin_stops: list[int],
+    goal_stops: list[int],
+    depart_s: int,
+    *,
+    use_heuristic: bool = True,
+    ride_factor: Mapping[int, float] | None = None,
+    banned: frozenset | set = frozenset(),
+    start: tuple | None = None,
+) -> Path:
+    """Return the lowest-cost path as a Path, or raise NoPathError.
+
+    ride_factor maps a ride edge index to a cost multiplier (>= 1; missing edges use 1). banned
+    holds (state, key) transitions that may not be taken. start = (state, clock time, cost g,
+    (boardings, walk s), last trip) begins the search at that state instead of the origin
+    (origin_stops and depart_s are then unused). Clock times in the result are always true
+    schedule times; only the search order uses the factors.
+    """
     goals = set(goal_stops)
-    if goals & set(origin_stops):
+    if start is None and goals & set(origin_stops):
         raise NoPathError("origin and destination are the same stop or station")
     h = heuristic_s(graph, goal_stops) if use_heuristic else [0.0] * len(graph.stop_ids)
+    factor = ride_factor or {}
     node_stop, node_time = graph.node_stop, graph.node_time
     tie = count()
     heap: list[tuple] = []
     closed: dict[tuple, tuple] = {}
 
-    def push(t, cost, state, parent, step, last_trip):
-        """Queue a state with priority (arrival-time bound, boardings, walk seconds)."""
-        f = t + (0.0 if state == GOAL else h[node_stop[state[0]]])
-        heapq.heappush(heap, (f, cost, next(tie), t, state, parent, step, last_trip))
+    def push(t, g, cost, state, parent, step, key, last_trip):
+        """Queue a state with priority (cost bound, boardings, walk seconds)."""
+        if (parent, key) in banned:
+            return
+        f = g + (0.0 if state == GOAL else h[node_stop[state[0]]])
+        heapq.heappush(heap, (f, cost, next(tie), g, t, state, parent, step, key, last_trip))
 
-    def push_walks(stop, t, cost, parent):
+    def push_walks(stop, t, g, cost, parent):
         """Queue walks from a stop at time t: straight to a goal, or to the next event there."""
         for other, walk_s in graph.walks[stop]:
             step = ("walk", None, stop, t, other, t + walk_s)
+            key = ("walk", stop, other)
             walked = (cost[0], cost[1] + walk_s)
             if other in goals:
-                push(t + walk_s, walked, GOAL, parent, step, NO_TRIP)
+                push(t + walk_s, g + walk_s, walked, GOAL, parent, step, key, NO_TRIP)
                 continue
             node = graph.first_node_at(other, t + walk_s)
             if node is not None:
-                push(node_time[node], walked, (node, FREE), parent, step, NO_TRIP)
+                arrive = node_time[node]
+                push(arrive, g + arrive - t, walked, (node, FREE), parent, step, key, NO_TRIP)
 
-    for stop in origin_stops:
-        node = graph.first_node_at(stop, depart_s)
-        if node is not None:
-            push(node_time[node], (0, 0), (node, FREE), None, None, NO_TRIP)
-        push_walks(stop, depart_s, (0, 0), None)
+    if start is None:
+        closed[START] = (None, None, None, depart_s, depart_s, (0, 0), NO_TRIP)
+        for stop in origin_stops:
+            node = graph.first_node_at(stop, depart_s)
+            if node is not None:
+                t0 = node_time[node]
+                push(t0, t0, (0, 0), (node, FREE), START, None, ("start", node), NO_TRIP)
+            push_walks(stop, depart_s, depart_s, (0, 0), START)
+    else:
+        state0, t0, g0, cost0, trip0 = start
+        heapq.heappush(heap, (g0, cost0, next(tie), g0, t0, state0, None, None, None, trip0))
 
     while heap:
-        _, cost, _, t, state, parent, step, last_trip = heapq.heappop(heap)
+        _, cost, _, g, t, state, parent, step, key, last_trip = heapq.heappop(heap)
         if state in closed:
             continue
         node, mode = state
         if mode == FREE and (node, FREE_WALK) in closed:
             continue
-        closed[state] = (parent, step)
+        closed[state] = (parent, step, key, t, g, cost, last_trip)
         if state == GOAL or (mode < 0 and node_stop[node] in goals):
-            return _path(closed, state)
+            return _trace(closed, state)
         for e in range(graph.ride_start[node], graph.ride_start[node + 1]):
             trip = graph.ride_trip[e]
             if mode >= 0 and trip != mode:
@@ -115,27 +198,33 @@ def search(
                 continue
             dst = graph.ride_dst[e]
             next_mode = FREE_WALK if graph.ride_alight_ok[e] else trip
-            step = ("ride", trip, node_stop[node], t, node_stop[dst], node_time[dst])
-            push(node_time[dst], (cost[0] + boarding, cost[1]), (dst, next_mode), state, step, trip)
+            t2 = node_time[dst]
+            step = ("ride", trip, node_stop[node], t, node_stop[dst], t2)
+            g2 = g + factor.get(e, 1.0) * (t2 - t)
+            ride_cost = (cost[0] + boarding, cost[1])
+            push(t2, g2, ride_cost, (dst, next_mode), state, step, ("ride", e), trip)
         if mode >= 0:
             continue
         nxt = node + 1
         if nxt < graph.n_nodes and node_stop[nxt] == node_stop[node]:
-            push(node_time[nxt], cost, (nxt, FREE), state, None, last_trip)
+            t2 = node_time[nxt]
+            push(t2, g + t2 - t, cost, (nxt, FREE), state, None, ("wait",), last_trip)
         if mode == FREE_WALK:
-            push_walks(node_stop[node], t, cost, state)
+            push_walks(node_stop[node], t, g, cost, state)
     raise NoPathError("no itinerary reaches the destination on this service date")
 
 
-def _path(closed: dict, state: tuple) -> list[tuple]:
-    """Follow parent links back from the final state and return the ride and walk steps."""
-    steps = []
+def _trace(closed: dict, state: tuple) -> Path:
+    """Follow parent links back from the final state and return the Path."""
+    states, trans, info = [], [], []
     while state is not None:
-        parent, step = closed[state]
-        if step is not None:
-            steps.append(step)
+        parent, step, key, t, g, cost, last_trip = closed[state]
+        states.append(state)
+        info.append((t, g, cost, last_trip))
+        if key is not None:
+            trans.append((key, step))
         state = parent
-    return steps[::-1]
+    return Path(states=states[::-1], trans=trans[::-1], info=info[::-1])
 
 
 def to_legs(steps: list[tuple]) -> list[list]:
@@ -169,35 +258,80 @@ def plan(
     hub) counts as the origin or destination. Raises NoPathError or KeyError (unknown stop).
     """
     tz = tz or ZoneInfo("America/Vancouver")
-    origin = graph.stop_index(origin_code)
-    destination = graph.stop_index(destination_code)
-    origins = graph.station_stops(origin) if whole_station else [origin]
-    goals = graph.station_stops(destination) if whole_station else [destination]
+    origins, goals = endpoints(graph, origin_code, destination_code, whole_station)
     try:
         steps = search(graph, origins, goals, depart_s)
     except NoPathError as exc:
-        raise NoPathError(
-            f"No itinerary from {graph.stop_names[origin]} ({origin_code}) to "
-            f"{graph.stop_names[destination]} ({destination_code}) leaving after "
-            f"{local_time(graph.service_date, depart_s, tz):%H:%M} on {graph.service_date}: {exc}."
-        ) from None
+        raise no_path_error(graph, origin_code, destination_code, depart_s, tz, exc) from None
+    return itinerary(graph, origin_code, destination_code, depart_s, steps, tz)
+
+
+def endpoints(
+    graph: Graph, origin_code: str, destination_code: str, whole_station: bool = True
+) -> tuple[list[int], list[int]]:
+    """Return (origin stops, goal stops) for two stop_codes; KeyError if one is unknown.
+
+    With whole_station every bay or platform of the hub (same name before " @ ") counts.
+    """
+    origin = graph.stop_index(origin_code)
+    destination = graph.stop_index(destination_code)
+    if not whole_station:
+        return [origin], [destination]
+    return graph.station_stops(origin), graph.station_stops(destination)
+
+
+def no_path_error(
+    graph: Graph, origin_code: str, destination_code: str, depart_s: int, tz: ZoneInfo, exc
+) -> NoPathError:
+    """Return a NoPathError naming both stops, the departure time and the date."""
+    origin = graph.stop_names[graph.stop_index(origin_code)]
+    destination = graph.stop_names[graph.stop_index(destination_code)]
+    return NoPathError(
+        f"No itinerary from {origin} ({origin_code}) to {destination} ({destination_code}) "
+        f"leaving after {local_time(graph.service_date, depart_s, tz):%H:%M} on "
+        f"{graph.service_date}: {exc}."
+    )
+
+
+def itinerary(
+    graph: Graph,
+    origin_code: str,
+    destination_code: str,
+    depart_s: int,
+    steps: list[tuple],
+    tz: ZoneInfo,
+    scheduled: list[tuple[int, int]] | None = None,
+) -> dict:
+    """Return one planner-contract itinerary for a path's steps.
+
+    Without scheduled, the step times are schedule times and expected_* stay null. With
+    scheduled (one (departure, arrival) pair in seconds per leg of to_legs(steps)), the step
+    times are expected times (median-delay mode): they fill expected_*, scheduled_* come from
+    scheduled, and total_travel_time_s uses the expected arrival.
+    """
 
     def iso(seconds: int) -> str:
         """Format a service-day time as ISO 8601 with the local offset."""
         return local_time(graph.service_date, seconds, tz).isoformat(timespec="seconds")
 
-    legs = [
-        {
-            "mode": kind,
-            "route_short_name": graph.trip_routes[trip] if kind == "ride" else None,
-            "trip_id": graph.trip_ids[trip] if kind == "ride" else None,
-            "board_stop_name": graph.stop_names[a],
-            "alight_stop_name": graph.stop_names[b],
-            "scheduled_departure": iso(ta),
-            "scheduled_arrival": iso(tb),
-        }
-        for kind, trip, a, ta, b, tb in to_legs(steps)
-    ]
+    legs = []
+    for i, (kind, trip, a, ta, b, tb) in enumerate(to_legs(steps)):
+        sched = scheduled[i] if scheduled is not None else (ta, tb)
+        legs.append(
+            {
+                "mode": kind,
+                "route_short_name": graph.trip_routes[trip] if kind == "ride" else None,
+                "trip_id": graph.trip_ids[trip] if kind == "ride" else None,
+                "board_stop_name": graph.stop_names[a],
+                "alight_stop_name": graph.stop_names[b],
+                "scheduled_departure": iso(sched[0]),
+                "scheduled_arrival": iso(sched[1]),
+                "expected_departure": iso(ta) if scheduled is not None else None,
+                "expected_arrival": iso(tb) if scheduled is not None else None,
+            }
+        )
+    origin = graph.stop_index(origin_code)
+    destination = graph.stop_index(destination_code)
     rides = sum(leg["mode"] == "ride" for leg in legs)
     return {
         "service_date": graph.service_date.isoformat(),
