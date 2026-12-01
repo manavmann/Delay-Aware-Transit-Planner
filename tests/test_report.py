@@ -435,6 +435,18 @@ def test_clear_report_keeps_named_files_and_subfolders(tmp_path):
     assert sorted(p.name for p in tmp_path.iterdir()) == ["label_cleaning.csv", "sub"]
 
 
+def test_clear_report_refuses_the_evaluation_folder(tmp_path):
+    """The evaluation folder, a folder inside it, or one holding it is never cleared."""
+    eval_dir = tmp_path / "outputs" / "eval"
+    (eval_dir / "practice").mkdir(parents=True)
+    for target in (eval_dir, eval_dir / "practice", tmp_path / "outputs"):
+        with pytest.raises(ValueError):
+            build_report.clear_report(target, protect=eval_dir)
+    report = tmp_path / "outputs" / "report"
+    report.mkdir()
+    assert build_report.clear_report(report, protect=eval_dir) == 0
+
+
 def test_main_runs_every_step_in_order_and_stops_at_a_failure(tmp_path, monkeypatch, capsys):
     """With labels reused: all seven scripts run in order, itinerary JSON is saved, tables are
     written; a failing step stops the run with exit status 1."""
@@ -442,6 +454,9 @@ def test_main_runs_every_step_in_order_and_stops_at_a_failure(tmp_path, monkeypa
     out.mkdir(parents=True)
     (out / "label_cleaning.csv").write_text("kept")
     (out / "stale.txt").write_text("old")
+    practice = tmp_path / "outputs" / "eval" / "practice"
+    practice.mkdir(parents=True)
+    (practice / "eval_practice_summary.md").write_text("evaluation")
     written = []
     monkeypatch.setattr(build_report.tables, "write_all", lambda *a: written.append(a) or {})
     monkeypatch.setattr(build_report.tables, "summary_markdown", lambda s: "summary")
@@ -455,6 +470,7 @@ def test_main_runs_every_step_in_order_and_stops_at_a_failure(tmp_path, monkeypa
         "train_quantile.py",
     ]
     assert not (out / "stale.txt").exists() and (out / "label_cleaning.csv").read_text() == "kept"
+    assert (practice / "eval_practice_summary.md").read_text() == "evaluation"  # never cleared
     assert json.loads((out / "sfu_metrotown_0800_median.json").read_text()) == [{"legs": []}]
     assert written and all("--final" not in c for c in runner.calls)
 

@@ -135,6 +135,14 @@ def test_held_out_days_need_final_and_print_the_banner(tmp_path, captured, capsy
     assert "WARNING: --final scores on held_out_test" in err
 
 
+def test_outputs_go_to_the_eval_folder_outside_the_report_folder(tmp_path):
+    """Practice runs write to outputs/eval/practice, --final runs to outputs/eval/heldout; never
+    to outputs/report (which build_report.py clears)."""
+    assert evaluate.output_dir(tmp_path, False) == tmp_path / "outputs" / "eval" / "practice"
+    assert evaluate.output_dir(tmp_path, True) == tmp_path / "outputs" / "eval" / "heldout"
+    assert "report" not in evaluate.output_dir(tmp_path, False).parts
+
+
 def test_final_flag_only_with_split_final_and_options_are_checked():
     """--final with another split, or a zero count, is a usage error."""
     with pytest.raises(SystemExit):

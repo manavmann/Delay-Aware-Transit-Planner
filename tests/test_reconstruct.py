@@ -595,3 +595,83 @@ def test_cli_rejects_end_before_start():
     """--end before --start is a usage error."""
     with pytest.raises(SystemExit):
         build_labels.parse_args(["--start", "2026-11-06", "--end", "2026-11-05"])
+
+
+# --- trips vanishing from the feed, and last stops ---------------------------------------------
+
+
+def vanishing_polls(listed_until, predictions):
+    """Polls every 150 s from 07:55 to 08:20 (filler keeps them going); T1 is listed with
+    predictions {seq: time} only up to listed_until, then vanishes from the feed."""
+    rows, poll = [], local(7, 55)
+    while poll <= local(8, 20):
+        rows.append(filler(poll))
+        if poll <= listed_until:
+            rows += [tu(poll, "T1", seq, pred) for seq, pred in predictions.items()]
+        poll += timedelta(seconds=150)
+    return rows
+
+
+def test_finished_trip_last_listed_stop_gets_a_label():
+    """T1 vanishes right after the 08:10 poll that still lists its last stop (seq 7), predicted
+    for 08:12:30: polling goes on and the prediction is 2.5 min ahead, so it is labelled."""
+    rows, report = run(vanishing_polls(local(8, 10), {7: local(8, 12, 30)}))
+    assert rows[("T1", 7)]["observed_arrival_utc"] == local(8, 12, 30)
+    assert rows[("T1", 7)]["label_source"] == "trip_update"
+    assert report.removed["unresolved"] == 0
+
+
+def test_trip_vanishing_mid_route_with_far_predictions_stays_unresolved():
+    """T1 vanishes after the 07:57:30 poll. Stop 1 was predicted 3.5 min ahead (labelled); stop 3
+    (11.5 min ahead) and stop 7 (15 min ahead) are left unresolved, though polling went on."""
+    preds = {1: local(8, 1), 3: local(8, 9), 7: local(8, 12, 30)}
+    rows, report = run(vanishing_polls(local(7, 57, 30), preds))
+    assert rows[("T1", 1)]["observed_arrival_utc"] == local(8, 1)
+    assert ("T1", 3) not in rows and ("T1", 7) not in rows
+    assert report.removed["unresolved"] == 2
+
+
+def test_trip_vanishing_into_a_polling_gap_gets_no_label():
+    """T1 is last listed at 08:10 with seq 7 predicted 08:12:30, then polling pauses for 20 min
+    (inside T1's active window): polling did not go on, so its upcoming stop gets no label (the
+    polling_gap rule removes the trip)."""
+    rows_in = vanishing_polls(local(8, 10), {7: local(8, 12, 30)})
+    rows_in = [r for r in rows_in if not (local(8, 10) < r["poll_time_utc"] < local(8, 30))]
+    rows_in.append(filler(local(8, 30)))
+    rows, report = run(rows_in)
+    assert ("T1", 7) not in rows and report.removed["polling_gap"] == 1
+
+
+def test_cancelled_trip_gets_no_labels_even_from_vehicle_positions():
+    """A CANCELED trip that vanishes, with a vehicle reported STOPPED_AT its last stop, keeps no
+    labels: every stop is removed as canceled_or_skipped."""
+    preds = {1: local(8, 1), 3: local(8, 6, 40)}
+    rows_in = [
+        {**r, "schedule_relationship": "CANCELED"} if r["trip_id"] == "T1" else r
+        for r in vanishing_polls(local(8, 0), preds)
+    ]
+    vps = [vp(local(8, 12, 30), "T1", 7, "STOPPED_AT", local(8, 12))]
+    rows, report = run(rows_in, vps)
+    assert not any(trip == "T1" for trip, _ in rows)
+    assert report.removed["canceled_or_skipped"] == 3 and report.last_stop_vp == 1
+
+
+def test_last_stop_never_listed_is_labelled_from_a_vehicle_stopped_at_it():
+    """As in the real feed, trip_updates never list T1's last stop (seq 7). A vehicle seen
+    STOPPED_AT seq 7 at 08:11:40 gives it a vehicle_position label; without one there is no
+    row for it (it is not counted as unresolved either)."""
+    preds = {1: local(8, 1), 3: local(8, 6, 40)}
+    polls = vanishing_polls(local(8, 5), preds)
+    vps = [
+        vp(local(8, 10), "T1", 7, "IN_TRANSIT_TO", local(8, 9, 50)),
+        vp(local(8, 12, 30), "T1", 7, "STOPPED_AT", local(8, 11, 40)),
+    ]
+    rows, report = run(polls, vps)
+    last = rows[("T1", 7)]
+    assert last["label_source"] == "vehicle_position" and last["time_source"] is None
+    assert last["observed_arrival_utc"] == local(8, 11, 40)
+    assert last["delay_s"] == 100 and last["stop_id"] == "S7"
+    assert report.last_stop_vp == 1 and report.reconstructed == 3
+    rows, report = run(polls)
+    assert ("T1", 7) not in rows and report.last_stop_vp == 0
+    assert report.reconstructed == 2 and report.removed["unresolved"] == 0

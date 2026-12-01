@@ -19,9 +19,11 @@ unreplayable for that planner. A trip's last stop is never labelled in the curre
 --impute-last-stop estimates it from the trip's last observed stop plus the scheduled running
 time instead (counted in the summary).
 
-Writes <data root>/outputs/report/<prefix>_rows.csv, _comparison.csv, _calibration.csv,
-_calibration.png, _summary.md and _summary.json (prefix eval_practice, or eval_heldout with
---final, unless --out-prefix is given). Results do not depend on --workers. No network requests.
+Writes <prefix>_rows.csv, _comparison.csv, _calibration.csv, _calibration.png, _summary.md and
+_summary.json to <data root>/outputs/eval/practice/ (prefix eval_practice), or with --final to
+<data root>/outputs/eval/heldout/ (prefix eval_heldout); --out-prefix changes the prefix. That
+folder is outside outputs/report/, which build_report.py clears. Results do not depend on
+--workers. No network requests.
 """
 
 from __future__ import annotations
@@ -48,7 +50,12 @@ from transit.eval.splits import (
 from transit.logger.poll import find_repo_root, load_config
 from transit.planner.astar import MIN_TRANSFER_S
 
-REPORT = Path("outputs") / "report"
+EVAL = Path("outputs") / "eval"
+
+
+def output_dir(data_root: Path, held_out: bool) -> Path:
+    """Return <data root>/outputs/eval/heldout with --final, else .../eval/practice."""
+    return Path(data_root) / EVAL / ("heldout" if held_out else "practice")
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -196,7 +203,7 @@ def run(args, split_days, days: list[date], root: Path, data_root: Path) -> int:
 
     held_out = split_days.held_out
     prefix = args.out_prefix or ("eval_heldout" if held_out else "eval_practice")
-    out = data_root / REPORT
+    out = output_dir(data_root, held_out)
     out.mkdir(parents=True, exist_ok=True)
     title = f"Planner evaluation, split {args.split} {split_days.score_part}"
     plot = metrics.plot_calibration(
