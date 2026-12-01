@@ -4,7 +4,8 @@ Run from the repo root:
     python scripts/report/build_report.py --data-root DIR --start 2026-11-13 --end 2026-11-28
 
 Steps, in order (each script's console output is saved next to its results):
-  1. build labels for --start..--end and write the label cleaning table
+  1. build labels for --start..--end and write the label cleaning table; check the labels of
+     --validation-days against vehicle positions (label_validation.md)
   2. scripts/run_baseline.py --split milestone1
   3. scripts/train_lgbm.py --split milestone1
   4. scripts/train_quantile.py --split final   (calibration window only; never --final)
@@ -12,7 +13,10 @@ Steps, in order (each script's console output is saved next to its results):
   6. notebooks/eda.ipynb executed to eda.html  (milestone1 train window)
   7. scripts/plan_trip.py --from/--to/--time on --plan-date, schedule and median mode
      (median mode uses the quantile model from step 4)
-  8. tables (baseline vs LightGBM, feature importance, quantile coverage/pinball), the heatmap
+  8. scripts/plan_trip.py --deadline for each Monte Carlo query (MC_QUERIES): itineraries ranked
+     by P(on time), arrival range, transfer risks and the latest safe departure at --confidence,
+     saved as montecarlo_<name>.json / .md / .txt
+  9. tables (baseline vs LightGBM, feature importance, quantile coverage/pinball), the heatmap
      PNG and report_summary.md / .json
 
 --skip-labels reuses the labels already in DIR/labels (and their cleaning table). The other files
@@ -34,13 +38,29 @@ from zoneinfo import ZoneInfo
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
+import label_validation  # noqa: E402
 import labels_table  # noqa: E402
+import montecarlo_md  # noqa: E402
 import tables  # noqa: E402
 
 from transit.logger.poll import find_repo_root  # noqa: E402
 from transit.planner.graph import next_weekday  # noqa: E402
 
 REPORT = Path("outputs") / "report"
+VALIDATION_DAYS = "2026-11-18,2026-11-20,2026-11-22"  # Wed, Fri, Sun of the milestone1 train window
+# (name, title, from stop_code, to stop_code, depart after, deadline)
+MC_QUERIES = (
+    ("sfu_metrotown", "SFU Exchange to Metrotown", "51861", "52692", "08:00", "09:00"),
+    ("sfu_surrey_central", "SFU Exchange to Surrey Central", "51861", "61035", "08:00", "09:15"),
+    (
+        "lougheed_surrey_central",
+        "Lougheed to Surrey Central",
+        "58430",  # Lougheed Station @ Bay 6 (whole station: the bays the planner's routes use)
+        "61035",
+        "08:00",
+        "08:45",
+    ),
+)
 
 
 @dataclass
@@ -66,7 +86,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--plan-date", type=date.fromisoformat, help="itinerary date (default: next weekday)"
     )
     parser.add_argument("--label", default="sfu_metrotown", help="itinerary file name prefix")
+    parser.add_argument(
+        "--validation-days",
+        default=VALIDATION_DAYS,
+        help="comma-separated train days checked against vehicle positions",
+    )
+    parser.add_argument("--confidence", default="0.9", help="latest safe departure confidence")
     args = parser.parse_args(argv)
+    args.validation_days = [date.fromisoformat(d) for d in args.validation_days.split(",") if d]
     if not args.skip_labels and (args.start is None or args.end is None):
         parser.error("--start and --end are required unless --skip-labels is given")
     if args.start and args.end and args.end < args.start:
@@ -75,7 +102,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 
 def script_steps(root: Path, data_root: Path, args: argparse.Namespace, plan_date: date):
-    """Return the script runs of steps 2-7 in order."""
+    """Return the script runs of steps 2-8 in order."""
     out = data_root / REPORT
     dr = ["--data-root", str(data_root)]
     scripts = root / "scripts"
@@ -125,6 +152,33 @@ def script_steps(root: Path, data_root: Path, args: argparse.Namespace, plan_dat
             "itineraries (median)",
             [*plan, "--cost", "median", "--model", str(model)],
             f"{stem}_median.txt",
+        ),
+        *(
+            Step(
+                f"Monte Carlo {name}",
+                [
+                    str(scripts / "plan_trip.py"),
+                    "--from",
+                    origin,
+                    "--to",
+                    destination,
+                    "--date",
+                    plan_date.isoformat(),
+                    "--time",
+                    depart,
+                    "--deadline",
+                    deadline,
+                    "--confidence",
+                    str(args.confidence),
+                    "--model",
+                    str(model),
+                    "--json-out",
+                    str(out / f"montecarlo_{name}.json"),
+                    *dr,
+                ],
+                f"montecarlo_{name}.txt",
+            )
+            for name, _, origin, destination, depart, deadline in MC_QUERIES
         ),
     ]
 
@@ -199,6 +253,11 @@ def main(argv: list[str] | None = None, root: Path | None = None, runner=subproc
     else:
         print(f"== labels {args.start}..{args.end}")
         labels = labels_table.build(data_root, args.start, args.end, out, root)
+    if args.validation_days:
+        print(f"== label validation {', '.join(map(str, args.validation_days))}")
+        label_validation.write(data_root, args.validation_days, out, root)
+        print((out / "label_validation.md").read_text(encoding="utf-8").rstrip())
+    titles = {name: title for name, title, *_ in MC_QUERIES}
     for step in steps:
         print(f"== {step.name}")
         try:
@@ -210,6 +269,13 @@ def main(argv: list[str] | None = None, root: Path | None = None, runner=subproc
         if step.name.startswith("itineraries"):
             json_path = (out / step.output).with_suffix(".json")
             json_path.write_text(json.dumps(itineraries_json(text), indent=2), encoding="utf-8")
+        if step.name.startswith("Monte Carlo"):
+            name = step.output.removeprefix("montecarlo_").removesuffix(".txt")
+            record_path = out / f"montecarlo_{name}.json"
+            if record_path.is_file():  # written by plan_trip.py --json-out
+                record = json.loads(record_path.read_text(encoding="utf-8"))
+                md = montecarlo_md.summary_md(record, titles[name])
+                (out / f"montecarlo_{name}.md").write_text(md, encoding="utf-8")
     print("== tables and summary")
     summary = tables.write_all(data_root, root, labels)
     print(tables.summary_markdown(summary))

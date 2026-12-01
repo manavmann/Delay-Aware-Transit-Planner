@@ -176,3 +176,49 @@ def test_check_diversity_rejects_weekend():
     """The check is for weekday service."""
     with pytest.raises(SystemExit):
         check_diversity.parse_args(["--date", "2026-11-14"])
+
+
+def test_plan_trip_deadline_prints_reliability_and_latest_safe_departure(
+    tiny_graph, monkeypatch, capsys, tmp_path
+):
+    """--deadline: itineraries ranked by p_on_time with the Monte Carlo fields, the latest safe
+    departure, and --json-out with the whole result. No delays here, so every on-time
+    itinerary has p_on_time 1 and leaving later than 8:05 misses every bus that is on time."""
+    import numpy as np
+
+    from transit.decision import montecarlo
+    from transit.planner import delays
+
+    feed = make_feed(STOPS, FIVE_WAYS)
+    st = delays.planner_stop_times(
+        feed, tiny_graph.service_date, set(feed.routes["route_id"]), set()
+    )
+    timetable = montecarlo.build_timetable(st, np.zeros((len(st), 5)))
+    monkeypatch.setattr(delays, "find_model", lambda models_dir, path: Path("stub.json"))
+    monkeypatch.setattr(montecarlo, "load_timetable", lambda cfg, root, day, path: timetable)
+    out_json = tmp_path / "mc.json"
+    argv = ARGS + ["--exact-stop", "--deadline", "08:29", "--json-out", str(out_json)]
+    assert plan_trip.main(argv) == 0
+    out = capsys.readouterr().out
+    itineraries = printed_json(out)
+    assert [it["p_on_time"] for it in itineraries][:3] == [1.0, 1.0, 1.0]
+    assert [it["legs"][0]["route_short_name"] for it in itineraries][:3] == ["1", "2", "4"]
+    assert "P(arrive by 08:29) = 100.0%" in out and "transfer 2 -> 3 at Stop X missed 0.0%" in out
+    assert "latest safe departure: 08:05" in out
+    record = json.loads(out_json.read_text())
+    assert record["latest_safe_departure"]["departure"] == "08:05"
+    assert record["query"]["deadline"] == "08:29" and set(record["runtime_s"]) == {
+        "load_s",
+        "plan_and_monte_carlo_s",
+        "latest_safe_departure_s",
+    }
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [["--deadline", "07:00"], ["--confidence", "0"], ["--confidence", "1.2"], ["--scenarios", "0"]],
+)
+def test_plan_trip_rejects_bad_monte_carlo_options(bad):
+    """A deadline before the departure, a confidence outside (0, 1] or no scenarios is refused."""
+    with pytest.raises(SystemExit):
+        plan_trip.parse_args(ARGS + bad)

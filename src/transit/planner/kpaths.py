@@ -48,6 +48,7 @@ from zoneinfo import ZoneInfo
 import numpy as np
 
 from transit.planner.astar import (
+    MIN_TRANSFER_S,
     NoPathError,
     Path,
     endpoints,
@@ -199,6 +200,7 @@ def k_paths_penalty(
     penalty: float = DEFAULT_PENALTY,
     max_searches: int = MAX_SEARCHES,
     dominance: bool = False,
+    min_transfer_s: int = MIN_TRANSFER_S,
 ) -> tuple[list[Path], int]:
     """Return (up to k distinct paths sorted by true arrival, searches run).
 
@@ -215,7 +217,14 @@ def k_paths_penalty(
     kept: list[Path] = []
     searches = 0
     while len(kept) < k and searches < max_searches:
-        path = find_path(graph, origins, goals, depart_s, ride_factor=edge_factor)
+        path = find_path(
+            graph,
+            origins,
+            goals,
+            depart_s,
+            ride_factor=edge_factor,
+            min_transfer_s=min_transfer_s,
+        )
         searches += 1
         added = add_distinct(graph, kept, path)
         if dominance:
@@ -261,6 +270,7 @@ def k_paths_yen(
     max_paths: int = MAX_YEN_PATHS,
     max_spurs: int = MAX_YEN_SPURS,
     dominance: bool = False,
+    min_transfer_s: int = MIN_TRANSFER_S,
 ) -> list[Path]:
     """Return up to k paths with distinct ride legs from Yen's k-shortest paths (true times).
 
@@ -270,7 +280,7 @@ def k_paths_yen(
     do not count towards k. It stops after max_paths paths or max_spurs spur searches, whichever
     comes first.
     """
-    first = find_path(graph, origins, goals, depart_s)
+    first = find_path(graph, origins, goals, depart_s, min_transfer_s=min_transfer_s)
     accepted = [first]
     candidates: list[tuple] = []
     queued = {first.keys}
@@ -293,7 +303,15 @@ def k_paths_yen(
             }
             start = None if i == 0 else (spur_state, *prev.info[i])
             try:
-                spur = find_path(graph, origins, goals, depart_s, banned=banned, start=start)
+                spur = find_path(
+                    graph,
+                    origins,
+                    goals,
+                    depart_s,
+                    banned=banned,
+                    start=start,
+                    min_transfer_s=min_transfer_s,
+                )
             except NoPathError:
                 continue
             if i == 0:
@@ -322,6 +340,7 @@ def k_paths(
     penalty: float = DEFAULT_PENALTY,
     max_searches: int = MAX_SEARCHES,
     dominance: bool = True,
+    min_transfer_s: int = MIN_TRANSFER_S,
 ) -> KPaths:
     """Return up to k distinct paths: the penalty method, or Yen's when that is more diverse.
 
@@ -329,12 +348,14 @@ def k_paths(
     both methods keep searching, within their limits, to replace the ones dropped.
     """
     paths, searches = k_paths_penalty(
-        graph, origins, goals, depart_s, k, penalty, max_searches, dominance
+        graph, origins, goals, depart_s, k, penalty, max_searches, dominance, min_transfer_s
     )
     weak = len(paths) < k or diversity(graph, paths)[0] < len(paths)
     if not weak:
         return KPaths(paths, "penalty", searches, yen_tried=False)
-    yen = k_paths_yen(graph, origins, goals, depart_s, k, dominance=dominance)
+    yen = k_paths_yen(
+        graph, origins, goals, depart_s, k, dominance=dominance, min_transfer_s=min_transfer_s
+    )
     if diversity(graph, yen) > diversity(graph, paths):
         return KPaths(yen, "yen", searches, yen_tried=True)
     return KPaths(paths, "penalty", searches, yen_tried=True)
@@ -362,6 +383,7 @@ def plan_k(
     whole_station: bool = True,
     scheduled_times=None,
     dominance: bool = True,
+    min_transfer_s: int = MIN_TRANSFER_S,
 ) -> PlanResult:
     """Plan up to k distinct itineraries and return them as planner-contract dicts.
 
@@ -375,7 +397,16 @@ def plan_k(
     origins, goals = endpoints(graph, origin_code, destination_code, whole_station)
     started = time.perf_counter()
     try:
-        found = k_paths(graph, origins, goals, depart_s, k, penalty, dominance=dominance)
+        found = k_paths(
+            graph,
+            origins,
+            goals,
+            depart_s,
+            k,
+            penalty,
+            dominance=dominance,
+            min_transfer_s=min_transfer_s,
+        )
     except NoPathError as exc:
         raise no_path_error(graph, origin_code, destination_code, depart_s, tz, exc) from None
     itineraries = []

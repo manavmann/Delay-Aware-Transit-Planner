@@ -15,7 +15,9 @@ REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / "scripts" / "report"))
 
 import build_report  # noqa: E402
+import label_validation  # noqa: E402
 import labels_table  # noqa: E402
+import montecarlo_md  # noqa: E402
 import notebook_html  # noqa: E402
 import tables  # noqa: E402
 
@@ -351,6 +353,9 @@ def test_steps_never_use_final_and_point_at_existing_scripts():
         "notebook_html.py",
         "plan_trip.py",
         "plan_trip.py",
+        "plan_trip.py",
+        "plan_trip.py",
+        "plan_trip.py",
     ]
     assert all(Path(s.argv[0]).is_file() for s in all_steps)
     assert all(
@@ -360,9 +365,19 @@ def test_steps_never_use_final_and_point_at_existing_scripts():
     )
     quantile = all_steps[2].argv
     assert quantile[quantile.index("--split") + 1] == "final" and "--final" not in quantile
-    median = all_steps[-1].argv
+    median = all_steps[6].argv
     assert median[median.index("--model") + 1].endswith("quantile_final_calibration.json")
-    assert "2026-11-30" in median and all_steps[-1].output == "sfu_metrotown_0800_median.txt"
+    assert "2026-11-30" in median and all_steps[6].output == "sfu_metrotown_0800_median.txt"
+    mc_steps = all_steps[7:]
+    assert [s.output for s in mc_steps] == [
+        "montecarlo_sfu_metrotown.txt",
+        "montecarlo_sfu_surrey_central.txt",
+        "montecarlo_lougheed_surrey_central.txt",
+    ]
+    first = mc_steps[0].argv
+    assert first[first.index("--deadline") + 1] == "09:00"
+    assert first[first.index("--confidence") + 1] == "0.9"
+    assert first[first.index("--json-out") + 1].endswith("montecarlo_sfu_metrotown.json")
 
 
 def test_check_never_final_refuses():
@@ -431,6 +446,7 @@ def test_main_runs_every_step_in_order_and_stops_at_a_failure(tmp_path, monkeypa
     monkeypatch.setattr(build_report.tables, "write_all", lambda *a: written.append(a) or {})
     monkeypatch.setattr(build_report.tables, "summary_markdown", lambda s: "summary")
     argv = ["--data-root", str(tmp_path), "--skip-labels", "--plan-date", "2026-11-30"]
+    argv += ["--validation-days", ""]  # no labels or feeds in tmp_path
     runner = fake_runner()
     assert build_report.main(argv, root=REPO, runner=runner) == 0
     assert [Path(c[1]).name for c in runner.calls][:3] == [
@@ -445,3 +461,84 @@ def test_main_runs_every_step_in_order_and_stops_at_a_failure(tmp_path, monkeypa
     failing = fake_runner(fail_on="train_lgbm.py")
     assert build_report.main(argv, root=REPO, runner=failing) == 1
     assert len(failing.calls) == 2 and "LightGBM failed" in capsys.readouterr().err
+
+
+def test_bracket_stats_shares_and_signed_median():
+    """Rows before, inside and after [lower, vp]; rows without a bracket are left out."""
+    obs = np.array([100.0, 150.0, 250.0, 300.0, 50.0]) * 1000
+    vp = np.array([200.0, 200.0, 200.0, 400.0, np.nan]) * 1000
+    low = np.array([120.0, 120.0, 120.0, 100.0, 0.0]) * 1000
+    s = label_validation.bracket_stats(obs, vp, low)
+    assert s["rows_with_bracket"] == 4
+    assert (s["too_early_pct"], s["inside_pct"], s["too_late_pct"]) == (25.0, 50.0, 25.0)
+    assert s["signed_label_minus_vp_median_s"] == -75.0  # of -100, -50, +50, -100
+    assert s["bracket_width_median_s"] == 80.0
+    md = label_validation.markdown(
+        [{"day": "d", "rows": 5, **{k: v for k, v in s.items() if k != "rows"}}]
+    )
+    assert "| d | 5 | 4 | 50.0% | 25.0% | 25.0% | -75 | 80 |" in md
+
+
+def test_montecarlo_summary_markdown():
+    """The summary names the safe departure, ranks itineraries and lists transfer risks."""
+    it = {
+        "origin": {"stop_name": "A"},
+        "destination": {"stop_name": "B"},
+        "legs": [
+            {
+                "mode": "walk",
+                "route_short_name": None,
+                "scheduled_departure": "2026-11-30T08:00:00-07:00",
+                "scheduled_arrival": "2026-11-30T08:02:00-07:00",
+            },
+            {
+                "mode": "ride",
+                "route_short_name": "145",
+                "scheduled_departure": "2026-11-30T08:08:00-07:00",
+                "scheduled_arrival": "2026-11-30T08:29:00-07:00",
+            },
+            {
+                "mode": "ride",
+                "route_short_name": "Expo Line",
+                "scheduled_departure": "2026-11-30T08:35:00-07:00",
+                "scheduled_arrival": "2026-11-30T08:58:00-07:00",
+            },
+        ],
+        "p_on_time": 0.913,
+        "arrival_quantiles": {
+            "p05": "2026-11-30T08:58:00-07:00",
+            "p50": "2026-11-30T08:58:00-07:00",
+            "p95": None,
+        },
+        "p_miss_first_vehicle": 0.0,
+        "transfer_risks": [{"from_route": "145", "to_route": "Expo Line", "p_miss": 0.08}],
+    }
+    record = {
+        "query": {
+            "from": "1",
+            "to": "2",
+            "service_date": "2026-11-30",
+            "depart_after": "08:00",
+            "deadline": "09:00",
+            "confidence": 0.9,
+            "cost": "schedule",
+            "scenarios": 1000,
+            "seed": 310,
+            "min_transfer_s": 120,
+            "static_gtfs": "2026-11-28",
+        },
+        "itineraries": [it],
+        "latest_safe_departure": {
+            "departure": "08:05",
+            "p_on_time": 0.91,
+            "confidence": 0.9,
+            "evaluated": {"08:00": 0.913, "08:05": 0.91},
+        },
+        "runtime_s": {"load_s": 9.0, "plan_and_monte_carlo_s": 0.6, "latest_safe_departure_s": 4},
+    }
+    md = montecarlo_md.summary_md(record, "Demo")
+    assert md.startswith("# Demo") and "**08:05**" in md
+    assert "| 1 | 145 > Expo Line | 08:08 | 08:58 | 91.3% | 08:58 / 08:58 / never |" in md
+    assert "first 0%, 145>Expo Line 8%" in md
+    record["latest_safe_departure"].update(departure=None, p_on_time=0.4)
+    assert "**none**" in montecarlo_md.summary_md(record, "Demo")

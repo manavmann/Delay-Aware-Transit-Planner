@@ -146,6 +146,19 @@ def test_vp_bounds_strict_ignores_in_transit_to_the_stop_itself():
     assert strict[1] == T0 and loose[1] == T0 + 100_000
 
 
+def test_vp_bounds_ignore_the_same_trip_id_on_another_day():
+    """Positions of trip T's run a day earlier (it reached stop 3) must not give today's lower
+    bound or hide today's positions; only positions within an hour of T's schedule count."""
+    lab = labels_frame(obs_s=(50, 200))
+    day = 86_400
+    yesterday = [(-day, 1), (-day + 100, 2), (-day + 250, 3)]
+    strict, loose = dl.vp_bounds(lab, vp_frame(yesterday + [(0, 1), (100, 2), (250, 3)]))
+    assert np.isnan(strict[0]) and loose[0] == T0
+    assert strict[1] == T0 and loose[1] == T0 + 100_000
+    only_yesterday, _ = dl.vp_bounds(lab, vp_frame(yesterday))
+    assert np.isnan(only_yesterday).all()
+
+
 def test_vp_bounds_empty_positions():
     """No positions gives NaN bounds."""
     lab = labels_frame(obs_s=(50, 200))

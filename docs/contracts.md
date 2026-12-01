@@ -193,8 +193,18 @@ every bus arrival and departure shifted by the delay model's predicted median (`
 | legs | array | in travel order; see below |
 | total_travel_time_s | int | final arrival minus requested_departure, in seconds (includes the first wait); median mode uses the expected final arrival |
 | n_transfers | int | number of ride legs minus 1 (0 for a one-seat ride); walks are not counted |
-| p_on_time | number or null | probability of arriving on time; null until the delay model is used |
-| arrival_quantiles | object or null | arrival-time quantiles; null until the delay model is used |
+| p_on_time | number or null | P(arrival <= deadline) from the Monte Carlo (`plan_trip.py --deadline`, `transit.decision.reliable.plan_reliable`); null without a deadline |
+| arrival_quantiles | object or null | `{"p05", "p50", "p95"}`: simulated arrival times (ISO 8601; null for a share of scenarios that never arrive); null without a deadline |
+
+With a deadline, each itinerary also has these fields, and the list is ranked by p_on_time, then
+by median arrival (instead of by arrival):
+
+| field | type | notes |
+|---|---|---|
+| deadline | string (ISO 8601) | the arrive-by time p_on_time refers to |
+| p_miss_first_vehicle | number | share of scenarios where the planned first vehicle leaves before the rider is there |
+| transfer_risks | array | one per transfer: `at_stop_name`, `from_route`, `to_route`, `p_miss` (share of scenarios where the planned connection is missed and a later trip of the route is taken) |
+| p_never_arrives | number | share of scenarios with no later trip to fall back on |
 
 Each leg:
 

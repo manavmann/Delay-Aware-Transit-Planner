@@ -19,6 +19,17 @@ of either) is left out; --keep-dominated keeps it.
 departure by the delay model's predicted median (q50) and plans on those expected times; the
 legs then also carry expected_departure and expected_arrival. It needs a trained quantile model:
 --model PATH, or the newest <data root>/models/quantile_*.json. Without one it stops with an error.
+
+--deadline HH:MM scores every itinerary by Monte Carlo (src/transit/decision/montecarlo.py, 1,000
+scenarios drawn from the quantile model, same model lookup as --cost median): p_on_time, arrival
+p05/p50/p95 and the chance of missing each transfer fill the contract fields, and the list is
+ranked by p_on_time, then median arrival. It also searches the latest safe departure: the latest
+minute after --time at which the best itinerary still reaches --confidence (default 0.9).
+--json-out PATH saves the whole result (query, itineraries, latest safe departure, runtimes).
+
+A transfer between two vehicles takes at least --min-transfer seconds (default: planner
+min_transfer_s in configs/routes.yaml, 120 s); a walking transfer takes the longer of that and
+its walk time.
 """
 
 from __future__ import annotations
@@ -32,7 +43,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from transit.logger.poll import find_repo_root, load_config
-from transit.planner.astar import NoPathError
+from transit.planner.astar import MIN_TRANSFER_S, NoPathError
 from transit.planner.graph import load_graph, next_weekday
 from transit.planner.kpaths import DEFAULT_K, DEFAULT_PENALTY, plan_k
 
@@ -78,6 +89,29 @@ def format_itinerary(itinerary: dict) -> str:
     return "\n".join(lines)
 
 
+def format_reliability(itinerary: dict) -> str:
+    """Return the Monte Carlo lines of an itinerary (p_on_time, arrival range, transfer risks)."""
+    q = itinerary["arrival_quantiles"]
+
+    def hm(iso: str | None) -> str:
+        return "never" if iso is None else datetime.fromisoformat(iso).strftime("%H:%M")
+
+    deadline = hm(itinerary["deadline"])
+    lines = [
+        f"  P(arrive by {deadline}) = {itinerary['p_on_time']:.1%} | arrival p05 {hm(q['p05'])}"
+        f", p50 {hm(q['p50'])}, p95 {hm(q['p95'])}"
+    ]
+    risks = [f"first vehicle missed {itinerary['p_miss_first_vehicle']:.1%}"]
+    risks += [
+        f"transfer {r['from_route']} -> {r['to_route']} at {r['at_stop_name']} missed "
+        f"{r['p_miss']:.1%}"
+        for r in itinerary["transfer_risks"]
+    ]
+    if itinerary["p_never_arrives"]:
+        risks.append(f"no later trip to fall back on {itinerary['p_never_arrives']:.1%}")
+    return "\n".join(lines + [f"  {r}" for r in risks])
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     """Parse the command-line options."""
     parser = argparse.ArgumentParser(description="Plan up to k itineraries between two stops.")
@@ -113,7 +147,33 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="also keep itineraries another one, arriving at the same time, beats on transfers "
         "and walking",
     )
+    parser.add_argument(
+        "--min-transfer",
+        type=int,
+        default=None,
+        help="least seconds between vehicles (default: planner min_transfer_s in the config)",
+    )
+    parser.add_argument(
+        "--deadline", type=parse_clock, default=None, help="arrive by HH:MM (Monte Carlo)"
+    )
+    parser.add_argument(
+        "--confidence",
+        type=float,
+        default=0.9,
+        help="p_on_time wanted for the latest safe departure (with --deadline)",
+    )
+    parser.add_argument("--scenarios", type=int, default=1000, help="Monte Carlo scenarios")
+    parser.add_argument("--seed", type=int, default=310, help="Monte Carlo seed")
+    parser.add_argument("--json-out", type=Path, default=None, help="save the full result here")
     args = parser.parse_args(argv)
+    if args.deadline is not None and args.deadline <= args.time:
+        parser.error("--deadline must be after --time")
+    if not 0 < args.confidence <= 1:
+        parser.error("--confidence must be in (0, 1]")
+    if args.scenarios < 1:
+        parser.error("--scenarios must be at least 1")
+    if args.min_transfer is not None and args.min_transfer < 0:
+        parser.error("--min-transfer must be >= 0")
     if args.k < 1:
         parser.error("--k must be at least 1")
     if args.penalty < 1:
@@ -131,22 +191,33 @@ def main(argv: list[str] | None = None) -> int:
         cfg["paths"]["static_dir"] = str(Path(args.data_root).resolve() / "static")
     tz = ZoneInfo(cfg["planner"]["timezone"])
     service_date = args.date or next_weekday(datetime.now(tz).date())
+    min_transfer = args.min_transfer
+    if min_transfer is None:
+        min_transfer = int(cfg["planner"].get("min_transfer_s", MIN_TRANSFER_S))
     started = time.perf_counter()
     scheduled_times = None
+    timetable = None
     try:
-        if args.cost == "median":
-            # Imported here so schedule mode never loads the delay-model stack.
+        if args.cost == "median" or args.deadline is not None:
+            # Imported here so plain schedule mode never loads the delay-model stack.
             from transit.planner import delays
 
             model_path = delays.find_model(data_root / "models", args.model)
+        if args.cost == "median":
             median = delays.load_median_graph(cfg, root, service_date, model_path)
             graph, cached, scheduled_times = median.graph, False, median.scheduled_times
         else:
             graph, cached = load_graph(cfg, root, service_date)
+        if args.deadline is not None:
+            from transit.decision import montecarlo
+
+            timetable = montecarlo.load_timetable(cfg, root, service_date, model_path)
     except FileNotFoundError as exc:
         print(f"ERROR {exc}", file=sys.stderr)
         return 1
     loaded = time.perf_counter()
+    if timetable is not None:
+        return run_deadline(args, graph, timetable, tz, scheduled_times, min_transfer, started)
     try:
         result = plan_k(
             graph,
@@ -159,6 +230,7 @@ def main(argv: list[str] | None = None) -> int:
             whole_station=not args.exact_stop,
             scheduled_times=scheduled_times,
             dominance=not args.keep_dominated,
+            min_transfer_s=min_transfer,
         )
     except (NoPathError, KeyError) as exc:
         print(exc.args[0] if exc.args else exc, file=sys.stderr)
@@ -173,6 +245,107 @@ def main(argv: list[str] | None = None) -> int:
         f"{'loaded from cache' if cached else 'built'} in {loaded - started:.2f} s "
         f"(static GTFS {graph.version})"
     )
+    return 0
+
+
+def run_deadline(args, graph, timetable, tz, scheduled_times, min_transfer, started) -> int:
+    """Plan, score by Monte Carlo, find the latest safe departure, print (and save) it all."""
+    from transit.decision import reliable
+
+    options = dict(
+        k=args.k,
+        penalty=args.penalty,
+        tz=tz,
+        whole_station=not args.exact_stop,
+        scheduled_times=scheduled_times,
+        min_transfer_s=min_transfer,
+        n=args.scenarios,
+        seed=args.seed,
+        dominance=not args.keep_dominated,
+    )
+    loaded = time.perf_counter()
+    try:
+        plan = reliable.plan_reliable(
+            graph, timetable, args.origin, args.destination, args.time, args.deadline, **options
+        )
+    except (NoPathError, KeyError) as exc:
+        print(exc.args[0] if exc.args else exc, file=sys.stderr)
+        return 1
+    planned = time.perf_counter()
+    safe = reliable.find_latest_safe_departure(
+        graph,
+        timetable,
+        args.origin,
+        args.destination,
+        args.time,
+        args.deadline,
+        args.confidence,
+        **options,
+    )
+    searched = time.perf_counter()
+
+    def clock(seconds: int | None) -> str | None:
+        if seconds is None:
+            return None
+        return f"{seconds // 3600:02d}:{seconds % 3600 // 60:02d}"
+
+    print(json.dumps(plan.itineraries, indent=2))
+    for n, itinerary in enumerate(plan.itineraries, start=1):
+        print(f"\n#{n} " + format_itinerary(itinerary))
+        print(format_reliability(itinerary))
+    if safe.departure_s is None:
+        best = "n/a" if safe.p_on_time is None else f"{safe.p_on_time:.1%}"
+        safe_line = (
+            f"latest safe departure: none - even leaving at {clock(args.time)} the best "
+            f"itinerary arrives by {clock(args.deadline)} with only {best} "
+            f"(< {args.confidence:.0%})"
+        )
+    else:
+        safe_line = (
+            f"latest safe departure: {clock(safe.departure_s)} (best itinerary P(on time) "
+            f"{safe.p_on_time:.1%} >= {args.confidence:.0%}; {len(safe.evaluations)} departure "
+            "times replanned)"
+        )
+    runtime = {
+        "load_s": round(loaded - started, 2),
+        "plan_and_monte_carlo_s": round(planned - loaded, 2),
+        "latest_safe_departure_s": round(searched - planned, 2),
+    }
+    print(f"\n{safe_line}")
+    print(
+        f"{len(plan.itineraries)} itinerary(ies), cost {args.cost}, method {plan.method}, "
+        f"{args.scenarios} scenarios (seed {args.seed}), min transfer {min_transfer} s; "
+        f"load {runtime['load_s']:.2f} s, plan + Monte Carlo "
+        f"{runtime['plan_and_monte_carlo_s']:.2f} s, "
+        f"latest safe departure {runtime['latest_safe_departure_s']:.2f} s "
+        f"(static GTFS {graph.version})"
+    )
+    if args.json_out is not None:
+        record = {
+            "query": {
+                "from": args.origin,
+                "to": args.destination,
+                "service_date": graph.service_date.isoformat(),
+                "depart_after": clock(args.time),
+                "deadline": clock(args.deadline),
+                "confidence": args.confidence,
+                "cost": args.cost,
+                "scenarios": args.scenarios,
+                "seed": args.seed,
+                "min_transfer_s": min_transfer,
+                "static_gtfs": graph.version,
+            },
+            "itineraries": plan.itineraries,
+            "latest_safe_departure": {
+                "departure": clock(safe.departure_s),
+                "p_on_time": safe.p_on_time,
+                "confidence": safe.confidence,
+                "evaluated": {clock(t): round(p, 4) for t, p in sorted(safe.evaluations.items())},
+            },
+            "runtime_s": runtime,
+        }
+        args.json_out.parent.mkdir(parents=True, exist_ok=True)
+        args.json_out.write_text(json.dumps(record, indent=2), encoding="utf-8")
     return 0
 
 
