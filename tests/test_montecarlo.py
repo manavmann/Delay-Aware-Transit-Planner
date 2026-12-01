@@ -1,5 +1,7 @@
 """Tests for Monte Carlo reliability, ranking and latest safe departure (src/transit/decision)."""
 
+import json
+
 import numpy as np
 import pytest
 from planner_feeds import FIVE_WAYS, FRI, STOPS, TZ, build, hms, make_feed
@@ -7,6 +9,7 @@ from planner_feeds import FIVE_WAYS, FRI, STOPS, TZ, build, hms, make_feed
 from transit.decision import montecarlo as mc
 from transit.decision import reliable
 from transit.decision.safe_departure import latest_safe_departure
+from transit.models import tails as tm
 from transit.planner import delays
 
 SPREAD = [-60.0, 0.0, 60.0, 180.0, 600.0]
@@ -231,3 +234,234 @@ def test_latest_safe_departure_gets_earlier_as_confidence_rises():
         assert res.p_on_time >= c
         later = res.departure_s + 60
         assert res.evaluations.get(later, 0.0) < c or later > hms("8:50")
+
+
+# --- empirical tails in the simulation ------------------------------------------------------
+
+
+def test_heavy_tail_makes_a_safe_looking_transfer_risky():
+    """Bus B is always 2-5 min early at X by its five quantiles, so with linear extrapolation
+    the 8:12 connection (rail, on time) is never missed. With real tails where every exceedance
+    past q95 is 10 min, the 5% of draws past q95 miss it and have no later trip."""
+    early = [-300.0, -240.0, -200.0, -150.0, -120.0]
+    tt = timetable(
+        make_feed(STOPS, FIVE_WAYS), lambda t, s: early if t == "B" else [0.0] * 5, rail=["3"]
+    )
+    legs = [ride("O", "X", "B", "8:02"), ride("X", "D", "C", "8:12")]
+    thin = mc.summarise(mc.simulate(tt, legs, hms("7:58"), n=4000), hms("8:30"))
+    assert thin.p_miss_transfers == [0.0] and thin.p_on_time == 1.0
+    tt.tails = tm.TailExceedances(np.full(tm.TAIL_POINTS, 600.0), None, 100, 5, 0)
+    heavy = mc.summarise(mc.simulate(tt, legs, hms("7:58"), n=4000), hms("8:30"))
+    assert heavy.p_miss_transfers[0] == pytest.approx(0.05, abs=0.012)
+    assert heavy.p_never_arrives == pytest.approx(heavy.p_miss_transfers[0])
+    assert heavy.p_on_time == pytest.approx(1 - heavy.p_miss_transfers[0])
+
+
+# --- per-date cache of stop times and quantiles ----------------------------------------------
+
+
+@pytest.fixture
+def cache_setup(tmp_path, monkeypatch):
+    """A fake static zip, a model JSON with tails and one booster, and stubs for the parts of
+    load_timetable that need real data. Counts the expensive steps."""
+    zip_path = tmp_path / "static" / "2026-11-10" / "gtfs.zip"
+    zip_path.parent.mkdir(parents=True)
+    zip_path.write_bytes(b"zip")
+    model = tmp_path / "models" / "quantile_x.json"
+    model.parent.mkdir()
+    (model.parent / "quantile_x_q05.txt").write_text("booster")
+    t = tm.TailExceedances(np.linspace(0, 900, tm.TAIL_POINTS), None, 10, 1, 0)
+    model.write_text(
+        json.dumps({"model_files": {"q05": "quantile_x_q05.txt"}, tm.RECORD_KEY: t.to_record()})
+    )
+    feed = make_feed(STOPS, FIVE_WAYS)
+    calls = {"feed": 0, "predict": 0}
+
+    def load_feed(path):
+        calls["feed"] += 1
+        return feed
+
+    def predict(st, day, m):
+        calls["predict"] += 1
+        return np.tile(SPREAD, (len(st), 1))
+
+    class Model:
+        tails = t
+
+    monkeypatch.setattr(mc, "latest_version", lambda folder, day: zip_path)
+    monkeypatch.setattr(mc, "load_feed", load_feed)
+    monkeypatch.setattr(
+        mc, "planner_route_ids", lambda f, targets, rail: (set(f.routes["route_id"]), set())
+    )
+    monkeypatch.setattr(mc.ConformalQuantiles, "load", classmethod(lambda cls, p: Model()))
+    monkeypatch.setattr(mc, "stop_event_quantiles", predict)
+    cfg = {
+        "planner": {"rail_routes": []},
+        "target_routes": {"bus": ["1"]},
+        "paths": {"static_dir": "static"},
+    }
+    return cfg, model, calls
+
+
+def test_quantile_cache_is_written_once_and_read_back(tmp_path, cache_setup):
+    """The first load predicts and writes <cache>/delay_quantiles/<date>_<version>_<key>.parquet;
+    the second reads it without parsing the GTFS or predicting, and builds the same timetable
+    (tails from the model JSON)."""
+    cfg, model, calls = cache_setup
+    cache = tmp_path / "cache"
+    first = mc.load_timetable(cfg, tmp_path, FRI, model, cache_dir=cache)
+    files = list((cache / "delay_quantiles").glob("*.parquet"))
+    assert len(files) == 1 and files[0].name.startswith("2026-11-13_2026-11-10_")
+    second = mc.load_timetable(cfg, tmp_path, FRI, model, cache_dir=cache)
+    assert calls == {"feed": 1, "predict": 1}
+    assert first.trips.keys() == second.trips.keys()
+    for trip_id, a in first.trips.items():
+        b = second.trips[trip_id]
+        assert np.array_equal(a.quantiles, b.quantiles) and a.route_id == b.route_id
+        assert np.array_equal(a.departure_s, b.departure_s) and a.is_bus == b.is_bus
+    assert first.departures == second.departures
+    assert np.allclose(second.tails.upper, first.tails.upper, atol=0.05)
+    mc.load_timetable(cfg, tmp_path, FRI, model)  # no cache_dir: always recomputed
+    assert calls == {"feed": 2, "predict": 2}
+
+
+def test_quantile_cache_key_changes_with_the_model_and_routes(tmp_path, cache_setup):
+    """Retraining (new booster bytes) or other target routes give a new cache file."""
+    cfg, model, _ = cache_setup
+    zip_path = tmp_path / "static" / "2026-11-10" / "gtfs.zip"
+
+    def path():
+        return mc.quantile_cache_path(tmp_path, FRI, zip_path, model, cfg)
+
+    base = path()
+    assert path() == base
+    (model.parent / "quantile_x_q05.txt").write_text("retrained booster")
+    after_booster = path()
+    cfg["target_routes"]["bus"].append("2")
+    after_routes = path()
+    assert len({base, after_booster, after_routes}) == 3
+
+
+# --- clutter filter -------------------------------------------------------------------------
+
+
+def test_drop_clutter_by_extra_transfers_and_lateness():
+    """The best (position 0) is kept; more than 2 transfers above it or a median arrival over
+    30 min after it is dropped; never arriving counts as late; None turns a rule off."""
+    transfers = [1, 3, 4, 0, 1, 1]
+    arrivals = [hms("8:30"), hms("8:40"), hms("8:35"), hms("9:00"), hms("9:01"), np.inf]
+    assert reliable.drop_clutter(transfers, arrivals) == [0, 1, 3]
+    assert reliable.drop_clutter(transfers, arrivals, max_extra_transfers=None) == [0, 1, 2, 3]
+    assert reliable.drop_clutter(transfers, arrivals, max_later_s=None) == [0, 1, 3, 4, 5]
+    assert reliable.drop_clutter(transfers, arrivals, None, None) == list(range(6))
+    assert reliable.drop_clutter([5, 0], [np.inf, hms("9:00")]) == [0, 1]  # best never arrives
+    assert reliable.drop_clutter([], []) == []
+
+
+def test_plan_reliable_drops_clutter_and_counts_it():
+    """No delays, deadline 8:30: route 1 (8:20, one seat) ranks first. Allowing 10 min later
+    and no extra transfer drops the 2+3 transfer (8:25) and routes 5 (8:35) and 6 (8:40)."""
+    feed = make_feed(STOPS, FIVE_WAYS)
+    g = build(feed)
+    tt = timetable(feed)
+    kw = dict(tz=TZ, whole_station=False)
+    every = reliable.plan_reliable(
+        g,
+        tt,
+        "10000",
+        "10003",
+        hms("7:58"),
+        hms("8:30"),
+        max_extra_transfers=None,
+        max_later_s=None,
+        **kw,
+    )
+    assert len(every.itineraries) == 5 and every.dropped == 0
+    lean = reliable.plan_reliable(
+        g,
+        tt,
+        "10000",
+        "10003",
+        hms("7:58"),
+        hms("8:30"),
+        max_extra_transfers=0,
+        max_later_s=600,
+        **kw,
+    )
+    routes = [[leg["route_short_name"] for leg in it["legs"]] for it in lean.itineraries]
+    assert routes == [["1"], ["4"]] and lean.dropped == 3
+    assert len(lean.reliabilities) == 2
+
+
+# --- origin buffer and the latest safe departure search -------------------------------------
+
+
+def test_rider_waiting_from_ready_s_catches_an_early_bus():
+    """Route 5 always leaves Y 90 s early (Y is not its first stop). A rider at Y from the
+    scheduled time misses it; one there 2 minutes before catches it."""
+    feed = make_feed(STOPS, FIVE_WAYS)
+    g = build(feed)
+    tt = timetable(feed, lambda t, s: [-90.0] * 5 if t == "F" else [0.0] * 5)
+    kw = dict(tz=TZ, whole_station=False, k=1)
+    late = reliable.plan_reliable(g, tt, "10001", "10003", hms("8:15"), hms("8:40"), **kw)
+    assert late.reliabilities[0].p_miss_first_vehicle == 1.0
+    early = reliable.plan_reliable(
+        g, tt, "10001", "10003", hms("8:15"), hms("8:40"), ready_s=hms("8:13"), **kw
+    )
+    assert early.reliabilities[0].p_miss_first_vehicle == 0.0
+    assert early.itineraries[0]["p_on_time"] == 1.0
+
+
+def route_every_5_minutes():
+    """Route 1 from O every 5 minutes 8:00-8:35, 20 min ride to D."""
+    trips = [
+        (f"A{m}", "1", [("O", f"8:{m:02d}"), ("D", f"8:{m + 20:02d}")]) for m in range(0, 40, 5)
+    ]
+    return make_feed({"O": 0.0, "D": 0.1}, trips)
+
+
+def test_latest_safe_departure_is_when_to_be_at_the_stop_before_the_bus():
+    """No delays, deadline 8:50: the 8:30 bus is the last on time. With a 2-minute buffer be at
+    the stop by 8:28 for it; with no buffer, by 8:30. At 8:29 only the 8:35 bus is left."""
+    feed = route_every_5_minutes()
+    g, tt = build(feed), timetable(feed)
+    kw = dict(tz=TZ, whole_station=False)
+    found = reliable.find_latest_safe_departure(
+        g, tt, "10000", "10001", hms("7:50"), hms("8:50"), 0.9, **kw
+    )
+    assert found.departure_s == hms("8:28") and found.origin_buffer_s == 120
+    assert found.first_vehicle == reliable.FirstVehicle("1", "Stop O", "2026-11-13T08:30:00-07:00")
+    assert found.evaluations[hms("8:29")] == 0.0
+    assert found.first_vehicles[hms("8:29")].scheduled_departure.endswith("08:35:00-07:00")
+    no_buffer = reliable.find_latest_safe_departure(
+        g, tt, "10000", "10001", hms("7:50"), hms("8:50"), 0.9, origin_buffer_s=0, **kw
+    )
+    assert no_buffer.departure_s == hms("8:30")
+    with pytest.raises(ValueError):
+        reliable.find_latest_safe_departure(
+            g, tt, "10000", "10001", hms("7:50"), hms("8:50"), 0.9, origin_buffer_s=-1, **kw
+        )
+
+
+def test_latest_safe_departure_search_uses_the_penalty_method_with_k_3(monkeypatch):
+    """Every replan runs the penalty method only (never Yen's fallback) with 3 itineraries,
+    whatever k the caller asked for."""
+    feed = route_every_5_minutes()
+    g, tt = build(feed), timetable(feed)
+    ks = []
+    real = reliable.k_paths_penalty
+
+    def penalty_only(*args, **kwargs):
+        ks.append(args[4])
+        return real(*args, **kwargs)
+
+    def no_yen(*args, **kwargs):
+        raise AssertionError("the search must not run k_paths (with Yen's fallback)")
+
+    monkeypatch.setattr(reliable, "k_paths_penalty", penalty_only)
+    monkeypatch.setattr(reliable, "k_paths", no_yen)
+    found = reliable.find_latest_safe_departure(
+        g, tt, "10000", "10001", hms("7:50"), hms("8:50"), 0.9, tz=TZ, whole_station=False, k=5
+    )
+    assert found.departure_s == hms("8:28")
+    assert ks and set(ks) == {reliable.SEARCH_K} and reliable.SEARCH_K == 3

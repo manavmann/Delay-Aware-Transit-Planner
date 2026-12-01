@@ -540,5 +540,18 @@ def test_montecarlo_summary_markdown():
     assert md.startswith("# Demo") and "**08:05**" in md
     assert "| 1 | 145 > Expo Line | 08:08 | 08:58 | 91.3% | 08:58 / 08:58 / never |" in md
     assert "first 0%, 145>Expo Line 8%" in md
+    assert "left out as clutter" not in md
+    record["latest_safe_departure"].update(
+        first_vehicle={"route": "145", "stop_name": "SFU Bay 1", "scheduled_departure": "08:08"},
+        origin_buffer_s=120,
+    )
+    record["query"].update(max_extra_transfers=2, max_later_min=30)
+    record["dropped_itineraries"] = 2
+    md = montecarlo_md.summary_md(record, "Demo")
+    assert (
+        "be at the stop by **08:05** at SFU Bay 1 for the 145 scheduled at 08:08 (120 s buffer)"
+        in md
+    )
+    assert "2 itinerary(ies) left out as clutter (more than 2 transfers" in md
     record["latest_safe_departure"].update(departure=None, p_on_time=0.4)
     assert "**none**" in montecarlo_md.summary_md(record, "Demo")

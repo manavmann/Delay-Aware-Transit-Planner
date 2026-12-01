@@ -5,9 +5,12 @@ For each itinerary we simulate N scenarios (default 1,000), vectorised with nump
 - Every bus trip gets one random quantile level u per scenario, held at all of its stops, so a
   late bus stays late along its route. The trip's delay at a stop is read from that stop's
   calibrated quantile curve (q05, q25, q50, q75, q95 from predict_delay_quantiles), linear
-  between the five points and extended linearly beyond q05 and q95 with the slope of the end
-  segment, then clipped to the label range [-600 s, +3600 s]. SkyTrain and walking keep their
-  schedule (the model is trained on bus arrivals only).
+  between the five points. Beyond q95 (u > 0.95) and below q05 (u < 0.05) the delay is drawn
+  from the empirical tails saved with the model (transit.models.tails: how far real delays went
+  past each calibration row's q95 or below its q05), by inverse CDF at the draw's position in the
+  tail, so it stays non-decreasing in u. A model without tails (older files) extends the end
+  segments linearly instead. Delays are clipped to the label range [-600 s, +3600 s]. SkyTrain
+  and walking keep their schedule (the model is trained on bus arrivals only).
 - A trip never leaves its first stop early: the departure delay there is clipped at 0. The
   model never sees first stops (trip_origin labels are dropped because the feed only repeats the
   schedule there), so its curves at origins are extrapolation (q05 about -3 min), while buses
@@ -23,6 +26,11 @@ For each itinerary we simulate N scenarios (default 1,000), vectorised with nump
   own random delay (up to MAX_FALLBACK later trips). That scenario counts as a missed
   connection for the leg. A scenario that cannot board at all never arrives.
 
+Loading (load_timetable) caches each service date's planner stop times and their predicted
+quantiles under <data root>/cache/delay_quantiles/, keyed by the static GTFS version, the model
+files and the route settings, so a second query on the same date skips the GTFS parse and the
+model predictions.
+
 Output per itinerary: p_on_time = P(arrival <= deadline), arrival p05/p50/p95, the miss
 probability of the first vehicle and of each transfer. Itineraries are ranked by p_on_time, then
 by median arrival.
@@ -30,6 +38,9 @@ by median arrival.
 
 from __future__ import annotations
 
+import hashlib
+import json
+import os
 import zlib
 from dataclasses import dataclass, field
 from datetime import date
@@ -41,6 +52,7 @@ import pandas as pd
 from transit.gtfs.static import latest_version
 from transit.models.conformal import ConformalQuantiles, predict_delay_quantiles
 from transit.models.quantile import QUANTILE_COLUMNS, QUANTILES
+from transit.models.tails import TAIL_LEVEL, TailExceedances, load_tails
 from transit.planner.astar import MIN_TRANSFER_S, to_legs
 from transit.planner.astar import Path as PlanPath
 from transit.planner.delays import planner_stop_times, prediction_rows
@@ -53,19 +65,30 @@ MAX_FALLBACK = 6  # later trips tried after missing the planned one
 MIN_DELAY_S, MAX_DELAY_S = -600.0, 3600.0  # same range as the labels
 
 
-def quantile_delay(u: np.ndarray, q: np.ndarray) -> np.ndarray:
+def quantile_delay(
+    u: np.ndarray, q: np.ndarray, tails: TailExceedances | None = None
+) -> np.ndarray:
     """Return the delay at quantile levels u from one curve q (5 values at LEVELS).
 
-    Linear between the five points; below q05 and above q95 the end segments' slopes continue.
-    Clipped to [MIN_DELAY_S, MAX_DELAY_S].
+    Linear between the five points. Above q95 the delay is q95 plus the empirical upper
+    exceedance at tail position (u - 0.95) / 0.05, below q05 it is q05 minus the lower one at
+    (0.05 - u) / 0.05. Without tails (or for a side with none) the end segment's slope continues
+    instead. Clipped to [MIN_DELAY_S, MAX_DELAY_S].
     """
     u = np.asarray(u, dtype=np.float64)
     q = np.asarray(q, dtype=np.float64)
     out = np.interp(u, LEVELS, q)
-    lo_slope = (q[1] - q[0]) / (LEVELS[1] - LEVELS[0])
-    hi_slope = (q[-1] - q[-2]) / (LEVELS[-1] - LEVELS[-2])
-    out = np.where(u < LEVELS[0], q[0] + (u - LEVELS[0]) * lo_slope, out)
-    out = np.where(u > LEVELS[-1], q[-1] + (u - LEVELS[-1]) * hi_slope, out)
+    low, high = u < LEVELS[0], u > LEVELS[-1]
+    if tails is not None and tails.lower is not None:
+        out = np.where(low, q[0] - tails.lower_at((LEVELS[0] - u) / TAIL_LEVEL), out)
+    else:
+        lo_slope = (q[1] - q[0]) / (LEVELS[1] - LEVELS[0])
+        out = np.where(low, q[0] + (u - LEVELS[0]) * lo_slope, out)
+    if tails is not None and tails.upper is not None:
+        out = np.where(high, q[-1] + tails.upper_at((u - LEVELS[-1]) / TAIL_LEVEL), out)
+    else:
+        hi_slope = (q[-1] - q[-2]) / (LEVELS[-1] - LEVELS[-2])
+        out = np.where(high, q[-1] + (u - LEVELS[-1]) * hi_slope, out)
     return np.clip(out, MIN_DELAY_S, MAX_DELAY_S)
 
 
@@ -83,10 +106,12 @@ class TripTimes:
 
 @dataclass
 class Timetable:
-    """The day's scheduled trips with delay quantiles, and departures by (route, stop)."""
+    """The day's scheduled trips with delay quantiles, departures by (route, stop), and the
+    model's delay tails (None: linear extrapolation beyond q05 and q95)."""
 
     trips: dict[str, TripTimes]
     departures: dict[tuple[str, str], list[tuple[int, str, int]]] = field(default_factory=dict)
+    tails: TailExceedances | None = None
 
     def __post_init__(self) -> None:
         """Index every trip's departures by (route_id, stop_id), sorted by time."""
@@ -103,8 +128,11 @@ class Timetable:
         self.departures = index
 
 
-def build_timetable(st: pd.DataFrame, quantiles: np.ndarray) -> Timetable:
-    """Build a Timetable from planner_stop_times rows and their (n, 5) delay quantiles.
+def build_timetable(
+    st: pd.DataFrame, quantiles: np.ndarray, tails: TailExceedances | None = None
+) -> Timetable:
+    """Build a Timetable from planner_stop_times rows, their (n, 5) delay quantiles and the
+    model's delay tails.
 
     st must be sorted by trip and stop_sequence (planner_stop_times is).
     """
@@ -126,7 +154,7 @@ def build_timetable(st: pd.DataFrame, quantiles: np.ndarray) -> Timetable:
             quantiles=q[a:b] if bus[a] else np.zeros((b - a, len(LEVELS))),
             is_bus=bool(bus[a]),
         )
-    return Timetable(trips)
+    return Timetable(trips, tails=tails)
 
 
 def stop_event_quantiles(st: pd.DataFrame, service_date: date, model) -> np.ndarray:
@@ -139,18 +167,90 @@ def stop_event_quantiles(st: pd.DataFrame, service_date: date, model) -> np.ndar
     return q
 
 
-def load_timetable(cfg: dict, root: Path, service_date: date, model_path: Path) -> Timetable:
-    """Load the static GTFS in effect that day and the quantile model; build the Timetable."""
+CACHE_FORMAT = 1
+CACHE_SUBDIR = "delay_quantiles"
+
+
+def _file_digest(path: Path) -> str:
+    """Return the sha256 of a file's bytes."""
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def quantile_cache_path(
+    cache_dir: Path, service_date: date, zip_path: Path, model_path: Path, cfg: dict
+) -> Path:
+    """Return the cache file of a service date's stop times and delay quantiles.
+
+    The name holds the date and the static GTFS version; the digest covers the GTFS zip, the
+    model JSON and its booster files, and the route settings, so any change makes a new file.
+    """
+    model_path = Path(model_path)
+    record = json.loads(model_path.read_text(encoding="utf-8"))
+    boosters = sorted(record.get("model_files", {}).values())
+    key = [
+        CACHE_FORMAT,
+        str(service_date),
+        _file_digest(zip_path),
+        _file_digest(model_path),
+        [_file_digest(model_path.parent / name) for name in boosters],
+        sorted(name for names in cfg["target_routes"].values() for name in names),
+        cfg["planner"]["rail_routes"],
+    ]
+    digest = hashlib.sha256(json.dumps(key, sort_keys=True).encode()).hexdigest()[:12]
+    name = f"{service_date}_{Path(zip_path).parent.name}_{digest}.parquet"
+    return Path(cache_dir) / CACHE_SUBDIR / name
+
+
+def write_cache(path: Path, st: pd.DataFrame, quantiles: np.ndarray) -> None:
+    """Save stop times and their quantiles as one parquet file (written whole, then renamed)."""
+    table = st.copy()
+    for i, column in enumerate(QUANTILE_COLUMNS):
+        table[column] = quantiles[:, i]
+    path.parent.mkdir(parents=True, exist_ok=True)
+    partial = path.with_name(path.name + f".{os.getpid()}.part")
+    table.to_parquet(partial, index=False)
+    os.replace(partial, path)
+
+
+def read_cache(path: Path) -> tuple[pd.DataFrame, np.ndarray]:
+    """Return (stop times, (n, 5) quantiles) from a file written by write_cache."""
+    table = pd.read_parquet(path)
+    quantiles = table[list(QUANTILE_COLUMNS)].to_numpy(np.float64)
+    return table.drop(columns=list(QUANTILE_COLUMNS)), quantiles
+
+
+def load_timetable(
+    cfg: dict,
+    root: Path,
+    service_date: date,
+    model_path: Path,
+    cache_dir: Path | None = None,
+) -> Timetable:
+    """Load the static GTFS in effect that day and the quantile model; build the Timetable.
+
+    With cache_dir, the day's stop times and predicted quantiles are read from
+    cache_dir/delay_quantiles/ when cached there, and saved there otherwise. The delay tails
+    always come from the model JSON.
+    """
     settings = cfg["planner"]
     zip_path = latest_version(Path(root) / cfg["paths"]["static_dir"], service_date)
     if zip_path is None:
         raise FileNotFoundError(f"no static GTFS saved on or before {service_date}")
+    cache = None
+    if cache_dir is not None:
+        cache = quantile_cache_path(cache_dir, service_date, zip_path, model_path, cfg)
+        if cache.is_file():
+            st, quantiles = read_cache(cache)
+            return build_timetable(st, quantiles, load_tails(model_path))
     feed = load_feed(zip_path)
     targets = sorted(name for names in cfg["target_routes"].values() for name in names)
     bus, rail = planner_route_ids(feed, targets, settings["rail_routes"])
     st = planner_stop_times(feed, service_date, bus, rail)
     model = ConformalQuantiles.load(model_path)
-    return build_timetable(st, stop_event_quantiles(st, service_date, model))
+    quantiles = stop_event_quantiles(st, service_date, model)
+    if cache is not None:
+        write_cache(cache, st, quantiles)
+    return build_timetable(st, quantiles, model.tails)
 
 
 @dataclass
@@ -184,11 +284,13 @@ def trip_levels(trip_id: str, n: int, seed: int) -> np.ndarray:
     return rng.random(n)
 
 
-def event_delays(trip: TripTimes, pos: int, u: np.ndarray) -> np.ndarray:
+def event_delays(
+    trip: TripTimes, pos: int, u: np.ndarray, tails: TailExceedances | None = None
+) -> np.ndarray:
     """Return the trip's delay at stop position pos for each scenario's level u (0 for rail)."""
     if not trip.is_bus:
         return np.zeros(len(u))
-    return quantile_delay(u, trip.quantiles[pos])
+    return quantile_delay(u, trip.quantiles[pos], tails)
 
 
 def _positions(trip: TripTimes, from_stop: str, to_stop: str, near_s: int | None):
@@ -270,11 +372,11 @@ def simulate(
         which = np.full(n, -1)
         for k, (trip_id, a, b) in enumerate(candidates(tt, leg)):
             trip, u = tt.trips[trip_id], u_of(trip_id)
-            dep_delay = event_delays(trip, a, u)
+            dep_delay = event_delays(trip, a, u, tt.tails)
             if a == 0:  # terminus: never leaves early (see the module docstring)
                 dep_delay = np.maximum(dep_delay, 0.0)
             dep = trip.departure_s[a] + dep_delay
-            arr = np.maximum(trip.arrival_s[b] + event_delays(trip, b, u), dep)
+            arr = np.maximum(trip.arrival_s[b] + event_delays(trip, b, u, tt.tails), dep)
             take = ~boarded & (dep >= ready)
             arrive[take] = arr[take]
             which[take] = k

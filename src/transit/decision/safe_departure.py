@@ -1,8 +1,9 @@
 """Latest safe departure: the latest time one can leave and still arrive on time with confidence.
 
-For a candidate departure time t (whole minutes), evaluate(t) replans the k itineraries leaving
-at t and returns the best p_on_time among them (Monte Carlo, montecarlo.py). The latest safe
-departure is the latest t in [earliest, deadline] with best p_on_time >= confidence.
+For a candidate time t (whole minutes), evaluate(t) replans the itineraries for t and returns the
+best p_on_time among them (Monte Carlo, montecarlo.py). The latest safe departure is the latest t
+in [earliest, latest] with best p_on_time >= confidence. reliable.find_latest_safe_departure uses
+t as the time to be at the origin stop, with latest = deadline minus the origin buffer.
 
 Leaving later can only remove options, so best p_on_time is treated as non-increasing in t and
 the search bisects over minutes: about log2(window in minutes) evaluations instead of one per

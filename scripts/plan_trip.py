@@ -23,8 +23,14 @@ legs then also carry expected_departure and expected_arrival. It needs a trained
 --deadline HH:MM scores every itinerary by Monte Carlo (src/transit/decision/montecarlo.py, 1,000
 scenarios drawn from the quantile model, same model lookup as --cost median): p_on_time, arrival
 p05/p50/p95 and the chance of missing each transfer fill the contract fields, and the list is
-ranked by p_on_time, then median arrival. It also searches the latest safe departure: the latest
-minute after --time at which the best itinerary still reaches --confidence (default 0.9).
+ranked by p_on_time, then median arrival. Clutter is left out: itineraries with more than
+--max-extra-transfers (default 2) transfers above the best one's, or arriving (median) more than
+--max-later minutes (default 30) after it; a negative value turns a rule off. It also searches
+the latest safe departure: the latest minute after --time to be at the origin stop, at least
+--origin-buffer seconds (default 120) before the first vehicle's scheduled departure, at which
+the best itinerary still reaches --confidence (default 0.9); the search replans with the penalty
+method only, 3 itineraries per replan. The day's stop times and delay quantiles are cached in
+<data root>/cache/delay_quantiles/, so later queries on the same date load faster.
 --json-out PATH saves the whole result (query, itineraries, latest safe departure, runtimes).
 
 A transfer between two vehicles takes at least --min-transfer seconds (default: planner
@@ -162,6 +168,27 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=0.9,
         help="p_on_time wanted for the latest safe departure (with --deadline)",
     )
+    parser.add_argument(
+        "--origin-buffer",
+        type=int,
+        default=120,
+        help="be at the origin stop at least this many seconds before the first vehicle's "
+        "scheduled departure (latest safe departure)",
+    )
+    parser.add_argument(
+        "--max-extra-transfers",
+        type=int,
+        default=2,
+        help="leave out itineraries with more transfers than the best one's plus this "
+        "(with --deadline; negative: keep all)",
+    )
+    parser.add_argument(
+        "--max-later",
+        type=float,
+        default=30,
+        help="leave out itineraries arriving (median) more than this many minutes after the "
+        "best one (with --deadline; negative: keep all)",
+    )
     parser.add_argument("--scenarios", type=int, default=1000, help="Monte Carlo scenarios")
     parser.add_argument("--seed", type=int, default=310, help="Monte Carlo seed")
     parser.add_argument("--json-out", type=Path, default=None, help="save the full result here")
@@ -172,6 +199,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         parser.error("--confidence must be in (0, 1]")
     if args.scenarios < 1:
         parser.error("--scenarios must be at least 1")
+    if args.origin_buffer < 0:
+        parser.error("--origin-buffer must be >= 0")
     if args.min_transfer is not None and args.min_transfer < 0:
         parser.error("--min-transfer must be >= 0")
     if args.k < 1:
@@ -211,7 +240,9 @@ def main(argv: list[str] | None = None) -> int:
         if args.deadline is not None:
             from transit.decision import montecarlo
 
-            timetable = montecarlo.load_timetable(cfg, root, service_date, model_path)
+            timetable = montecarlo.load_timetable(
+                cfg, root, service_date, model_path, cache_dir=data_root / "cache"
+            )
     except FileNotFoundError as exc:
         print(f"ERROR {exc}", file=sys.stderr)
         return 1
@@ -262,6 +293,8 @@ def run_deadline(args, graph, timetable, tz, scheduled_times, min_transfer, star
         n=args.scenarios,
         seed=args.seed,
         dominance=not args.keep_dominated,
+        max_extra_transfers=None if args.max_extra_transfers < 0 else args.max_extra_transfers,
+        max_later_s=None if args.max_later < 0 else args.max_later * 60,
     )
     loaded = time.perf_counter()
     try:
@@ -280,6 +313,7 @@ def run_deadline(args, graph, timetable, tz, scheduled_times, min_transfer, star
         args.time,
         args.deadline,
         args.confidence,
+        origin_buffer_s=args.origin_buffer,
         **options,
     )
     searched = time.perf_counter()
@@ -289,22 +323,33 @@ def run_deadline(args, graph, timetable, tz, scheduled_times, min_transfer, star
             return None
         return f"{seconds // 3600:02d}:{seconds % 3600 // 60:02d}"
 
+    def iso_clock(iso: str) -> str:
+        return datetime.fromisoformat(iso).strftime("%H:%M")
+
     print(json.dumps(plan.itineraries, indent=2))
     for n, itinerary in enumerate(plan.itineraries, start=1):
         print(f"\n#{n} " + format_itinerary(itinerary))
         print(format_reliability(itinerary))
+    first = safe.first_vehicle
     if safe.departure_s is None:
         best = "n/a" if safe.p_on_time is None else f"{safe.p_on_time:.1%}"
         safe_line = (
-            f"latest safe departure: none - even leaving at {clock(args.time)} the best "
+            f"latest safe departure: none - even at the stop at {clock(args.time)} the best "
             f"itinerary arrives by {clock(args.deadline)} with only {best} "
             f"(< {args.confidence:.0%})"
         )
     else:
         safe_line = (
-            f"latest safe departure: {clock(safe.departure_s)} (best itinerary P(on time) "
-            f"{safe.p_on_time:.1%} >= {args.confidence:.0%}; {len(safe.evaluations)} departure "
-            "times replanned)"
+            f"latest safe departure: be at {first.stop_name} by {clock(safe.departure_s)} for "
+            f"the {first.route} scheduled at {iso_clock(first.scheduled_departure)} (best "
+            f"itinerary P(on time) {safe.p_on_time:.1%} >= {args.confidence:.0%}; origin buffer "
+            f"{safe.origin_buffer_s} s; {len(safe.evaluations)} times replanned)"
+        )
+    if plan.dropped:
+        safe_line = (
+            f"{plan.dropped} itinerary(ies) left out as clutter (more than "
+            f"{args.max_extra_transfers} extra transfers or arriving over {args.max_later:g} "
+            f"min after the best)\n" + safe_line
         )
     runtime = {
         "load_s": round(loaded - started, 2),
@@ -333,11 +378,26 @@ def run_deadline(args, graph, timetable, tz, scheduled_times, min_transfer, star
                 "scenarios": args.scenarios,
                 "seed": args.seed,
                 "min_transfer_s": min_transfer,
+                "origin_buffer_s": args.origin_buffer,
+                "max_extra_transfers": args.max_extra_transfers,
+                "max_later_min": args.max_later,
                 "static_gtfs": graph.version,
             },
             "itineraries": plan.itineraries,
+            "dropped_itineraries": plan.dropped,
             "latest_safe_departure": {
                 "departure": clock(safe.departure_s),
+                "be_at_stop_by": clock(safe.departure_s),
+                "first_vehicle": (
+                    None
+                    if first is None
+                    else {
+                        "route": first.route,
+                        "stop_name": first.stop_name,
+                        "scheduled_departure": iso_clock(first.scheduled_departure),
+                    }
+                ),
+                "origin_buffer_s": safe.origin_buffer_s,
                 "p_on_time": safe.p_on_time,
                 "confidence": safe.confidence,
                 "evaluated": {clock(t): round(p, 4) for t, p in sorted(safe.evaluations.items())},

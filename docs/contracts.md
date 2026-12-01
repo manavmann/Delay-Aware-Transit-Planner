@@ -139,7 +139,10 @@ Output: a pandas DataFrame with the **same index** as `rows` and these float64 c
 
 The models are built by `scripts/train_quantile.py`, which writes
 `<data root>/models/quantile_<split>_<scored part>.json` and one booster file per quantile
-(`..._q05.txt` to `..._q95.txt`) next to it.
+(`..._q05.txt` to `..._q95.txt`) next to it. The JSON also holds `tail_exceedances`: how far real
+delays in the calibration window went past each row's calibrated q95 and below its q05, as an
+inverse CDF on 1,001 points (`transit.models.tails`); the Monte Carlo draws beyond q05 and q95
+from it. It is null in models trained before it was added.
 
 ## planner output
 
@@ -197,7 +200,11 @@ every bus arrival and departure shifted by the delay model's predicted median (`
 | arrival_quantiles | object or null | `{"p05", "p50", "p95"}`: simulated arrival times (ISO 8601; null for a share of scenarios that never arrive); null without a deadline |
 
 With a deadline, each itinerary also has these fields, and the list is ranked by p_on_time, then
-by median arrival (instead of by arrival):
+by median arrival (instead of by arrival). After ranking, an itinerary with more than 2 transfers
+above the top-ranked one's, or whose median simulated arrival is more than 30 minutes after the
+top-ranked one's, is left out (`plan_reliable(..., max_extra_transfers=, max_later_s=)`,
+`plan_trip.py --max-extra-transfers N --max-later MIN`; None or a negative value keeps all), so
+fewer than k may come back:
 
 | field | type | notes |
 |---|---|---|

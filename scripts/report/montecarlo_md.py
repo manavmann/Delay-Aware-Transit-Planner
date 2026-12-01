@@ -40,9 +40,16 @@ def summary_md(record: dict, title: str) -> str:
             f"{best} of the time"
         )
     else:
+        first = safe.get("first_vehicle")
+        bus = (
+            f" at {first['stop_name']} for the {first['route']} scheduled at "
+            f"{first['scheduled_departure']} ({safe['origin_buffer_s']} s buffer)"
+            if first
+            else ""
+        )
         safe_text = (
-            f"**{safe['departure']}** (best itinerary on time {safe['p_on_time']:.1%} "
-            f">= {safe['confidence']:.0%})"
+            f"be at the stop by **{safe['departure']}**{bus}; best itinerary on time "
+            f"{safe['p_on_time']:.1%} >= {safe['confidence']:.0%}"
         )
     lines = [
         f"# {title}",
@@ -54,6 +61,16 @@ def summary_md(record: dict, title: str) -> str:
         "",
         f"Latest safe departure at {q['confidence']:.0%} confidence: {safe_text}.",
         "",
+        *(
+            [
+                f"{record['dropped_itineraries']} itinerary(ies) left out as clutter (more than "
+                f"{q['max_extra_transfers']} transfers above the best one, or arriving over "
+                f"{q['max_later_min']:g} min after it).",
+                "",
+            ]
+            if record.get("dropped_itineraries")
+            else []
+        ),
         "| rank | routes | first vehicle | scheduled arrival | P(on time) | "
         "arrival p05 / p50 / p95 | P(miss) |",
         "|---|---|---|---|---|---|---|",

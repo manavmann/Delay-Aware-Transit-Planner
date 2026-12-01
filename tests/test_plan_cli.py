@@ -183,7 +183,8 @@ def test_plan_trip_deadline_prints_reliability_and_latest_safe_departure(
 ):
     """--deadline: itineraries ranked by p_on_time with the Monte Carlo fields, the latest safe
     departure, and --json-out with the whole result. No delays here, so every on-time
-    itinerary has p_on_time 1 and leaving later than 8:05 misses every bus that is on time."""
+    itinerary has p_on_time 1; the last on-time bus is route 4 at 8:05, so with the default
+    2-minute origin buffer one must be at the stop by 8:03. The cache goes under the data root."""
     import numpy as np
 
     from transit.decision import montecarlo
@@ -195,18 +196,33 @@ def test_plan_trip_deadline_prints_reliability_and_latest_safe_departure(
     )
     timetable = montecarlo.build_timetable(st, np.zeros((len(st), 5)))
     monkeypatch.setattr(delays, "find_model", lambda models_dir, path: Path("stub.json"))
-    monkeypatch.setattr(montecarlo, "load_timetable", lambda cfg, root, day, path: timetable)
+    cache_dirs = []
+
+    def fake_load(cfg, root, day, path, cache_dir=None):
+        cache_dirs.append(cache_dir)
+        return timetable
+
+    monkeypatch.setattr(montecarlo, "load_timetable", fake_load)
     out_json = tmp_path / "mc.json"
     argv = ARGS + ["--exact-stop", "--deadline", "08:29", "--json-out", str(out_json)]
+    argv += ["--data-root", str(tmp_path / "root")]
     assert plan_trip.main(argv) == 0
     out = capsys.readouterr().out
     itineraries = printed_json(out)
     assert [it["p_on_time"] for it in itineraries][:3] == [1.0, 1.0, 1.0]
     assert [it["legs"][0]["route_short_name"] for it in itineraries][:3] == ["1", "2", "4"]
     assert "P(arrive by 08:29) = 100.0%" in out and "transfer 2 -> 3 at Stop X missed 0.0%" in out
-    assert "latest safe departure: 08:05" in out
+    assert "latest safe departure: be at Stop O by 08:03 for the 4 scheduled at 08:05" in out
+    assert cache_dirs == [tmp_path / "root" / "cache"]
     record = json.loads(out_json.read_text())
-    assert record["latest_safe_departure"]["departure"] == "08:05"
+    safe = record["latest_safe_departure"]
+    assert safe["departure"] == safe["be_at_stop_by"] == "08:03"
+    assert safe["first_vehicle"] == {
+        "route": "4",
+        "stop_name": "Stop O",
+        "scheduled_departure": "08:05",
+    }
+    assert safe["origin_buffer_s"] == 120 and record["query"]["origin_buffer_s"] == 120
     assert record["query"]["deadline"] == "08:29" and set(record["runtime_s"]) == {
         "load_s",
         "plan_and_monte_carlo_s",
