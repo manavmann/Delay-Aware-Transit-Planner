@@ -51,11 +51,11 @@ def test_notebook_has_no_saved_outputs_or_magics():
 def test_notebook_runs_on_synthetic_labels(data_root, write_labels, monkeypatch, capsys):
     """With labels in the milestone1 train window every cell runs and Figure 1 is written."""
     delays = {("T1", 1): 60, ("T1", 3): 240, ("T1", 7): -30, ("T2", 1): 0, ("T2", 2): 400}
-    write_labels(data_root, date(2026, 10, 13), delays)
-    write_labels(data_root, date(2026, 10, 14), delays)
-    write_labels(data_root, date(2026, 10, 27), delays)  # milestone1 test: must not be read
+    write_labels(data_root, date(2026, 11, 17), delays)
+    write_labels(data_root, date(2026, 11, 18), delays)
+    write_labels(data_root, date(2026, 11, 24), delays)  # milestone1 test: must not be read
     ns = run_cells(monkeypatch, data_root)
-    assert set(ns["labels"]["service_date"]) == {date(2026, 10, 13), date(2026, 10, 14)}
+    assert set(ns["labels"]["service_date"]) == {date(2026, 11, 17), date(2026, 11, 18)}
     assert ns["per_day"].tolist() == [5, 5]
     # 240 s and 400 s are more than 3 min late: 4 of 10 labels.
     assert ns["overall"] == pytest.approx(40.0)

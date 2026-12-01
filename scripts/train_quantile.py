@@ -12,7 +12,11 @@ warning). Rows used for each step:
                                                     half by time                 second half by time
   final --final        train                        calibration window           held_out_test
 
-Test and held_out_test rows are never used for calibration. Prints coverage and mean width of
+Test and held_out_test rows are never used for calibration. The delay tails beyond the calibrated
+q05 and q95 (how far real delays went past them; transit.models.tails) are fitted on the whole
+calibration window for split final (both halves; they do not change any quantile, so the scored
+half's numbers are unaffected) and on the calibration rows otherwise, and saved in the JSON for
+the Monte Carlo. Prints coverage and mean width of
 the 50% and 90% intervals before and after calibration, the pinball loss of each quantile, and
 the median model's MAE next to the historical-average baseline and the point LightGBM (all three
 fitted on the same rows). Saves the models and a JSON of settings and scores under
@@ -95,6 +99,37 @@ def choose_rows(
     return train, calibration_window, scored, desc
 
 
+def tail_rows(
+    plan: CalibrationPlan,
+    cal_rows: pd.DataFrame,
+    score_rows: pd.DataFrame,
+    calibration_window: pd.DataFrame | None,
+) -> pd.DataFrame:
+    """Return the rows the delay tails are fitted on: the whole calibration window for split
+    final (read for --final; the scored part of the split without it), else the calibration
+    rows. Never test or held-out rows."""
+    if plan.rule == CALIBRATION_WINDOW:
+        return calibration_window
+    if plan.rule == CALIBRATION_HALVES:
+        return pd.concat([cal_rows, score_rows])
+    return cal_rows
+
+
+def format_tails(model) -> str:
+    """Return the printed lines about the fitted delay tails."""
+    t = model.tails.summary()
+    lines = [f"  delay tails fitted on {t['n_rows']:,} calibration rows"]
+    for side, name in (("upper", "above q95"), ("lower", "below q05")):
+        r = t[side]
+        reach = (
+            f"; exceedance p50 {r['p50']:.0f} s, p90 {r['p90']:.0f} s, p99 {r['p99']:.0f} s"
+            if r["n"]
+            else "; none, linear extrapolation is used"
+        )
+        lines.append(f"    {name}: {r['n']:,} rows ({r['share']:.1%}){reach}")
+    return "\n".join(lines)
+
+
 def interval_rows(y: np.ndarray, raw: np.ndarray, cal: np.ndarray) -> dict:
     """Return {interval: target, coverage and mean width before/after calibration}."""
     out = {}
@@ -138,7 +173,15 @@ def format_results(days, n_fit, n_score, model, desc, intervals, pinball, maes) 
     """Return the printed report."""
     lines = days.header_lines(n_fit, n_score)
     a = model.adjustments
+    iterations = ", ".join(
+        f"{column} {model.models.models[alpha].best_iteration}"
+        + ("*" if model.models.models[alpha].hit_cap else "")
+        for alpha, column in zip(QUANTILES, QUANTILE_COLUMNS, strict=True)
+    )
+    capped = any(m.hit_cap for m in model.models.models.values())
     lines += [
+        f"  best iteration (of at most {lgbm.NUM_BOOST_ROUND}): {iterations}"
+        + ("  (* CAP REACHED: early stopping did not trigger)" if capped else ""),
         f"  calibrate on {desc}: {model.n_calibration:,} rows",
         f"  conformal adjustment: 90% interval {a['90%']:+.1f} s, 50% interval {a['50%']:+.1f} s"
         " (added to each end)",
@@ -201,9 +244,11 @@ def main(argv: list[str] | None = None, root: Path | None = None) -> int:
     cal = model.adjust(raw)
     intervals, pinball = interval_rows(y, raw, cal), pinball_rows(y, raw, cal)
     maes = mae_rows(fit_rows, score_rows, cal)
+    model.fit_tails(tail_rows(plan, cal_rows, score_rows, window))
     print(
         format_results(days, len(fit_rows), len(score_rows), model, desc, intervals, pinball, maes)
     )
+    print(format_tails(model))
 
     stem = f"quantile_{args.split}_{days.score_part}"
     json_path = model.save(

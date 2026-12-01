@@ -6,11 +6,16 @@ least distance / that speed, so the heuristic never overestimates and is consist
 time a destination stop is popped, its arrival time is the earliest possible.
 
 Search states are (node, mode):
-- FREE_WALK: at the stop, just off a vehicle (or at the origin); may walk to a nearby stop;
-- FREE: at the stop after waiting or walking; walking again is never earlier than walking
-  straight away, so it is not allowed;
-- trip index >= 0: still on that trip because drop-off is not allowed at this stop.
+- FREE_WALK: just got off a vehicle at this stop. From here the rider can only reach the
+  destination, board another vehicle at the first event at this stop at least min_transfer_s
+  later (a "transfer" move), or walk to a nearby stop (taking at least min_transfer_s);
+- FREE: at the stop, free to board, after the transfer time, a walk, or at the origin; walking
+  again is never earlier than walking straight away, so it is not allowed;
+- trip index >= 0: on board that trip (every ride edge leads here, so a rider can stay on; it
+  is the only option where drop-off is not allowed).
 Boarding needs pickup allowed. Ties on arrival time go to fewer boardings, then less walking.
+The minimum transfer time defaults to MIN_TRANSFER_S (configs/routes.yaml planner.min_transfer_s
+in the scripts).
 
 find_path can also run with ride-edge cost factors (kpaths.py uses them to steer later searches
 away from routes already used) and with banned transitions or a mid-path start state (Yen's
@@ -41,6 +46,7 @@ FREE = -2
 GOAL = (-1, FREE)  # pseudo-state: reached a destination stop on foot
 START = (-2, FREE)  # pseudo-state: at the origin before the first move
 NO_TRIP = -1
+MIN_TRANSFER_S = 120  # least time between getting off one vehicle and boarding another
 
 
 @dataclass
@@ -127,8 +133,13 @@ def find_path(
     ride_factor: Mapping[int, float] | None = None,
     banned: frozenset | set = frozenset(),
     start: tuple | None = None,
+    min_transfer_s: int = MIN_TRANSFER_S,
 ) -> Path:
     """Return the lowest-cost path as a Path, or raise NoPathError.
+
+    min_transfer_s is the least time between getting off one vehicle and boarding another, at
+    the same stop or (if the walk is shorter) after walking to a nearby one. Staying on the same
+    trip, and walks from the origin or to the destination, are not transfers.
 
     ride_factor maps a ride edge index to a cost multiplier (>= 1; missing edges use 1). banned
     holds (state, key) transitions that may not be taken. start = (state, clock time, cost g,
@@ -153,8 +164,12 @@ def find_path(
         f = g + (0.0 if state == GOAL else h[node_stop[state[0]]])
         heapq.heappush(heap, (f, cost, next(tie), g, t, state, parent, step, key, last_trip))
 
-    def push_walks(stop, t, g, cost, parent):
-        """Queue walks from a stop at time t: straight to a goal, or to the next event there."""
+    def push_walks(stop, t, g, cost, parent, min_s=0):
+        """Queue walks from a stop at time t: straight to a goal, or to the next event there.
+
+        A walk to another vehicle takes at least min_s (the minimum transfer time); a walk to
+        the destination is not a transfer and takes its walking time.
+        """
         for other, walk_s in graph.walks[stop]:
             step = ("walk", None, stop, t, other, t + walk_s)
             key = ("walk", stop, other)
@@ -162,7 +177,7 @@ def find_path(
             if other in goals:
                 push(t + walk_s, g + walk_s, walked, GOAL, parent, step, key, NO_TRIP)
                 continue
-            node = graph.first_node_at(other, t + walk_s)
+            node = graph.first_node_at(other, t + max(walk_s, min_s))
             if node is not None:
                 arrive = node_time[node]
                 push(arrive, g + arrive - t, walked, (node, FREE), parent, step, key, NO_TRIP)
@@ -184,11 +199,19 @@ def find_path(
         if state in closed:
             continue
         node, mode = state
-        if mode == FREE and (node, FREE_WALK) in closed:
-            continue
         closed[state] = (parent, step, key, t, g, cost, last_trip)
         if state == GOAL or (mode < 0 and node_stop[node] in goals):
             return _trace(closed, state)
+        if mode == FREE_WALK:
+            # Just off a vehicle: board another one no sooner than min_transfer_s later at this
+            # stop, or walk (taking at least min_transfer_s) to a nearby one.
+            stop = node_stop[node]
+            ready = graph.first_node_at(stop, t + min_transfer_s)
+            if ready is not None:
+                t2 = node_time[ready]
+                push(t2, g + t2 - t, cost, (ready, FREE), state, None, ("transfer", node), NO_TRIP)
+            push_walks(stop, t, g, cost, state, min_transfer_s)
+            continue
         for e in range(graph.ride_start[node], graph.ride_start[node + 1]):
             trip = graph.ride_trip[e]
             if mode >= 0 and trip != mode:
@@ -197,20 +220,20 @@ def find_path(
             if boarding and not graph.ride_board_ok[e]:
                 continue
             dst = graph.ride_dst[e]
-            next_mode = FREE_WALK if graph.ride_alight_ok[e] else trip
             t2 = node_time[dst]
             step = ("ride", trip, node_stop[node], t, node_stop[dst], t2)
             g2 = g + factor.get(e, 1.0) * (t2 - t)
             ride_cost = (cost[0] + boarding, cost[1])
-            push(t2, g2, ride_cost, (dst, next_mode), state, step, ("ride", e), trip)
+            # Stay aboard (to ride on), and, where drop-off is allowed, get off.
+            push(t2, g2, ride_cost, (dst, trip), state, step, ("ride", e), trip)
+            if graph.ride_alight_ok[e]:
+                push(t2, g2, ride_cost, (dst, FREE_WALK), state, step, ("ride", e), trip)
         if mode >= 0:
             continue
         nxt = node + 1
         if nxt < graph.n_nodes and node_stop[nxt] == node_stop[node]:
             t2 = node_time[nxt]
             push(t2, g + t2 - t, cost, (nxt, FREE), state, None, ("wait",), last_trip)
-        if mode == FREE_WALK:
-            push_walks(node_stop[node], t, g, cost, state)
     raise NoPathError("no itinerary reaches the destination on this service date")
 
 

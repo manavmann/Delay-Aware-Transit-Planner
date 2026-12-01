@@ -3,7 +3,17 @@
 import random
 
 import pytest
-from planner_feeds import FIVE_WAYS, STOPS, TZ, build, ends, hms, make_feed
+from planner_feeds import (
+    FIVE_WAYS,
+    METRO_STOPS,
+    METRO_TRIPS,
+    STOPS,
+    TZ,
+    build,
+    ends,
+    hms,
+    make_feed,
+)
 
 from transit.planner import astar, kpaths
 
@@ -195,3 +205,165 @@ def test_plan_k_no_path_names_the_stops():
     g = build(make_feed(STOPS, FIVE_WAYS))
     with pytest.raises(astar.NoPathError, match="Stop O .*Stop D"):
         kpaths.plan_k(g, "10000", "10003", hms("9:00"), tz=TZ, whole_station=False)
+
+
+def fake_path(arrival: str, boardings: int, walk_s: int) -> astar.Path:
+    """Return a Path whose only information is its arrival, boardings and walk seconds."""
+    return astar.Path(states=[astar.START], trans=[], info=[(hms(arrival), 0, (boardings, walk_s))])
+
+
+@pytest.mark.parametrize(
+    ("p", "q", "expected"),
+    [
+        (("8:58", 2, 79), ("8:58", 3, 389), True),  # same arrival, fewer transfers, less walk
+        (("8:58", 1, 79), ("8:58", 2, 79), True),  # better on transfers only
+        (("8:58", 2, 0), ("8:58", 2, 79), True),  # better on walking only
+        (("8:58", 2, 79), ("8:58", 2, 79), False),  # equal on both
+        (("8:58", 1, 389), ("8:58", 2, 79), False),  # fewer transfers but more walking
+        (("8:58", 2, 79), ("9:00", 2, 79), False),  # earlier, otherwise equal: not compared
+        (("8:58", 1, 0), ("9:10", 3, 600), False),  # better on everything, other arrival
+    ],
+)
+def test_dominates_only_compares_itineraries_with_the_same_arrival(p, q, expected):
+    """Same arrival, no more transfers (boardings - 1) and no more walking, and better on one."""
+    assert kpaths.dominates(fake_path(*p), fake_path(*q)) is expected
+    assert not (
+        kpaths.dominates(fake_path(*p), fake_path(*q))
+        and kpaths.dominates(fake_path(*q), fake_path(*p))
+    )
+
+
+def test_transfers_count_one_seat_and_walk_only_alike():
+    """A walk-only path (0 boardings) and a one-seat ride both have 0 transfers."""
+    walk_only, one_seat = fake_path("9:00", 0, 600), fake_path("9:00", 1, 600)
+    assert kpaths.criteria(walk_only) == kpaths.criteria(one_seat) == (0, 600)
+    assert not kpaths.dominates(walk_only, one_seat)
+
+
+def test_non_dominated_drops_only_same_arrival_losers_and_keeps_order():
+    """Only the beaten path at the shared arrival time goes; the others keep their order."""
+    fast = fake_path("8:58", 2, 79)
+    beaten = fake_path("8:58", 3, 389)
+    later_worse = fake_path("9:10", 4, 900)
+    one_seat = fake_path("9:20", 1, 0)
+    paths = [beaten, later_worse, fast, one_seat]
+    assert kpaths.non_dominated(paths) == [later_worse, fast, one_seat]
+    assert kpaths.non_dominated([]) == []
+
+
+ROUTES_1 = ("T145", "EXPO1")
+ROUTES_2 = ("T145", "MIL", "EXPO2")
+
+
+def metro_graph():
+    """Return the SFU -> Metrotown graph (planner_feeds) and its (origins, goals)."""
+    g = build(make_feed(METRO_STOPS, METRO_TRIPS))
+    return g, ends(g)
+
+
+def test_sfu_metrotown_second_itinerary_is_found_without_the_rule():
+    """Without the rule, the penalised search returns #2 second, right after #1."""
+    g, (origin, goal) = metro_graph()
+    paths, searches = kpaths.k_paths_penalty(g, origin, goal, hms("8:00"), k=3)
+    assert [kpaths.trip_sequence(g, p) for p in paths] == [ROUTES_1, ROUTES_2, ("T144", "T110")]
+    assert searches == 3
+    first, second = paths[0], paths[1]
+    assert first.arrival == second.arrival == hms("8:58")
+    assert second.steps[0][0] == "walk"  # walks to S2 for the same 145
+    assert not kpaths.same_itinerary(g, first, second)  # the duplicate rule lets it through
+
+
+def test_sfu_metrotown_dominated_itinerary_is_dropped_and_backfilled():
+    """#1 (1 transfer, 79 s of walking) dominates #2 (same 8:58 arrival, 2 transfers, 389 s of
+    walking). The rule drops #2 and the search goes on to fill k = 3 with route 50."""
+    g, (origin, goal) = metro_graph()
+    dominated = kpaths.k_paths_penalty(g, origin, goal, hms("8:00"), k=3)[0]
+    first, second = dominated[0], dominated[1]
+    assert kpaths.criteria(first) == (1, 79) and kpaths.criteria(second) == (2, 389)
+    assert kpaths.dominates(first, second)
+
+    paths, searches = kpaths.k_paths_penalty(g, origin, goal, hms("8:00"), k=3, dominance=True)
+    assert [kpaths.trip_sequence(g, p) for p in paths] == [ROUTES_1, ("T144", "T110"), ("T50",)]
+    assert searches == 4  # one more search than without the rule, to backfill
+    assert not any(kpaths.dominates(p, q) for p in paths for q in paths)
+
+    found = kpaths.k_paths(g, origin, goal, hms("8:00"), k=3)
+    assert found.method == "penalty" and not found.yen_tried
+    assert [kpaths.trip_sequence(g, p) for p in found.paths] == [
+        ROUTES_1,
+        ("T144", "T110"),
+        ("T50",),
+    ]
+
+
+def test_sfu_metrotown_plan_k_keeps_only_the_one_transfer_version():
+    """End to end: plan_k at 08:00 has #1 first and no 2-transfer itinerary arriving 8:58."""
+    g, _ = metro_graph()
+    result = kpaths.plan_k(g, "10000", "10006", hms("8:00"), k=3, tz=TZ, whole_station=False)
+    arrivals = [it["legs"][-1]["scheduled_arrival"][11:16] for it in result.itineraries]
+    assert arrivals == ["08:58", "09:10", "09:20"]
+    assert [it["n_transfers"] for it in result.itineraries] == [1, 1, 0]
+    assert [leg["route_short_name"] for leg in result.itineraries[0]["legs"]] == [
+        "145",
+        None,
+        "Expo",
+    ]
+    kept = kpaths.plan_k(
+        g, "10000", "10006", hms("8:00"), k=3, tz=TZ, whole_station=False, dominance=False
+    )
+    assert [it["n_transfers"] for it in kept.itineraries] == [1, 2, 1]
+
+
+def test_later_itineraries_are_never_dropped_by_the_rule():
+    """The five ways arrive at five different times, so the rule changes nothing, even though
+    route 1 is earlier with no more transfers or walking than any of the others."""
+    g = build(make_feed(STOPS, FIVE_WAYS))
+    on = kpaths.k_paths(g, *ends(g), hms("7:58"), k=5)
+    off = kpaths.k_paths(g, *ends(g), hms("7:58"), k=5, dominance=False)
+    assert [routes_of(g, p) for p in on.paths] == [routes_of(g, p) for p in off.paths]
+    assert on.searches == off.searches and on.method == off.method == "penalty"
+
+
+# Two ways from O to D, both arriving 8:20: route 1 direct, or route 2 then route 3 at X.
+TIE_STOPS = {"O": 0.0, "X": 0.05, "D": 0.1}
+TIE_TRIPS = [
+    ("A", "1", [("O", "8:00"), ("D", "8:20")]),
+    ("B", "2", [("O", "8:02"), ("X", "8:10")]),
+    ("C", "3", [("X", "8:12"), ("D", "8:20")]),
+]
+
+
+def test_backfill_stops_at_the_search_cap():
+    """When the only alternative is dominated, the search runs to the 15-search cap and
+    returns fewer than k."""
+    g = build(make_feed(TIE_STOPS, TIE_TRIPS))
+    paths, searches = kpaths.k_paths_penalty(g, *ends(g), hms("7:58"), k=5, dominance=True)
+    assert [routes_of(g, p) for p in paths] == ["1"]
+    assert searches == kpaths.MAX_SEARCHES
+
+
+def test_k_paths_with_the_rule_returns_no_dominated_path_from_yen_either():
+    """Same 8:20 arrival, 1 transfer vs none: only route 1 survives; Yen's is tried and applies
+    the rule too."""
+    g = build(make_feed(TIE_STOPS, TIE_TRIPS))
+    found = kpaths.k_paths(g, *ends(g), hms("7:58"), k=5)
+    assert found.yen_tried and [routes_of(g, p) for p in found.paths] == ["1"]
+    yen = kpaths.k_paths_yen(g, *ends(g), hms("7:58"), k=5, dominance=True)
+    assert [routes_of(g, p) for p in yen] == ["1"]
+    assert [routes_of(g, p) for p in kpaths.k_paths_yen(g, *ends(g), hms("7:58"), k=5)] == [
+        "1",
+        "2+3",
+    ]
+
+
+def test_keep_applies_the_duplicate_rule_then_dominance():
+    """keep() first merges repeats of one itinerary, then drops dominated ones."""
+    g, direct, walked = sfu_paths()
+    assert kpaths.keep(g, [walked, direct], dominance=False) == [direct]
+    g, (origin, goal) = metro_graph()
+    paths = kpaths.k_paths_penalty(g, origin, goal, hms("8:00"), k=3)[0]
+    assert len(kpaths.keep(g, paths, dominance=False)) == 3
+    assert [kpaths.trip_sequence(g, p) for p in kpaths.keep(g, paths, dominance=True)] == [
+        ROUTES_1,
+        ("T144", "T110"),
+    ]

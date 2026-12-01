@@ -197,7 +197,16 @@ def vp_bounds(lab: pd.DataFrame, vp: pd.DataFrame) -> tuple[np.ndarray, np.ndarr
     loose = np.full(len(lab), np.nan)
     if vp.empty or lab.empty:
         return strict, loose
-    vp = vp[vp["trip_id"].isin(set(lab["trip_id"]))].sort_values(["trip_id", "poll_time_utc"])
+    # trip_ids repeat every service day and the two UTC folders hold parts of two of them, so
+    # only positions within VP_WINDOW_MS of the trip's scheduled times belong to this run.
+    span = lab.groupby("trip_id")["sched_ms"].agg(["min", "max"])
+    vp = vp.join(span, on="trip_id", how="inner")
+    vp = vp[
+        (vp["obs_ms"] >= vp["min"] - VP_WINDOW_MS) & (vp["obs_ms"] <= vp["max"] + VP_WINDOW_MS)
+    ].drop(columns=["min", "max"])
+    if vp.empty:
+        return strict, loose
+    vp = vp.sort_values(["trip_id", "poll_time_utc"])
     seq = vp["current_stop_sequence"].to_numpy("float64")
     at_stop = vp["current_status"].to_numpy() == "STOPPED_AT"
     vp = vp.assign(furthest=seq, reached=np.where(at_stop, seq, seq - 0.5))

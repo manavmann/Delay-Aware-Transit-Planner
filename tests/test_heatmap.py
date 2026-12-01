@@ -136,10 +136,10 @@ def test_route_names_follow_each_days_static_version(data_root, write_labels):
     assert names == {WED: "145", date(2026, 11, 12): "R5"}
 
 
-TRAIN_WED = date(2026, 10, 14)  # milestone1 train (and final train)
-M1_TEST = date(2026, 10, 27)  # milestone1 test (inside final train)
-CALIBRATION = date(2026, 11, 10)  # final calibration
-HELD_OUT = date(2026, 11, 17)  # final held_out_test
+TRAIN_WED = date(2026, 11, 18)  # milestone1 train (and final train)
+M1_TEST = date(2026, 11, 24)  # milestone1 test (and final calibration)
+CALIBRATION = date(2026, 11, 25)  # final calibration (and milestone1 test)
+HELD_OUT = date(2026, 11, 27)  # final held_out_test
 ALL_DAYS = {TRAIN_WED, M1_TEST, CALIBRATION, HELD_OUT}
 
 
@@ -169,7 +169,7 @@ def test_script_end_to_end(data_root, write_labels, capsys):
     assert hm.main(["--data-root", str(data_root)], root=REPO) == 0
     out = capsys.readouterr().out
     assert (data_root / "outputs" / "figure1_delay_heatmap.png").is_file()
-    assert "labels used: 2026-10-14, 1 day" in out
+    assert "labels used: 2026-11-18, 1 day" in out
     parts = [line.split() for line in out.splitlines()]
     counts = {p[0]: p[-1] for p in parts if p and p[0] in hm.ROUTE_ORDER}
     assert counts["145"] == "2" and counts["R5"] == "1"
@@ -183,18 +183,18 @@ def test_default_reads_only_the_milestone1_train_window(
     opened = spy_on_reads(monkeypatch)
     assert hm.main(["--data-root", str(data_root)], root=REPO) == 0
     assert opened == {TRAIN_WED}
-    assert "milestone1 train window 2026-10-11 to 2026-10-24" in capsys.readouterr().out
+    assert "milestone1 train window 2026-11-14 to 2026-11-23" in capsys.readouterr().out
 
 
 def test_final_split_never_reads_calibration_or_held_out(
     data_root, write_labels, monkeypatch, capsys
 ):
-    """--split final plots its train window (Oct 11 - Nov 7) only."""
+    """--split final plots its train window (Nov 14 - Nov 23) only."""
     write_every_window(data_root, write_labels)
     opened = spy_on_reads(monkeypatch)
     assert hm.main(["--split", "final", "--data-root", str(data_root)], root=REPO) == 0
-    assert opened == {TRAIN_WED, M1_TEST}
-    assert "final train window 2026-10-11 to 2026-11-07" in capsys.readouterr().out
+    assert opened == {TRAIN_WED}
+    assert "final train window 2026-11-14 to 2026-11-23" in capsys.readouterr().out
 
 
 def test_default_with_only_test_days_fails_without_reading_them(
@@ -221,10 +221,10 @@ def test_start_end_override_the_window(data_root, write_labels, monkeypatch, cap
     """--start/--end replace the split window, and the title says so."""
     write_every_window(data_root, write_labels)
     opened = spy_on_reads(monkeypatch)
-    argv = ["--start", "2026-10-20", "--end", "2026-10-31", "--data-root", str(data_root)]
+    argv = ["--start", "2026-11-20", "--end", "2026-11-24", "--data-root", str(data_root)]
     assert hm.main(argv, root=REPO) == 0
     assert opened == {M1_TEST}
-    assert "window 2026-10-20 to 2026-10-31 (--start/--end)" in capsys.readouterr().out
+    assert "window 2026-11-20 to 2026-11-24 (--start/--end)" in capsys.readouterr().out
 
 
 def test_all_days_cannot_be_combined_with_start_or_end():

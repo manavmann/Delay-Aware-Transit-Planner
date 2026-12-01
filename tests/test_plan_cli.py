@@ -7,7 +7,7 @@ import sys
 from pathlib import Path
 
 import pytest
-from planner_feeds import FIVE_WAYS, STOPS, build, hms, make_feed
+from planner_feeds import FIVE_WAYS, METRO_STOPS, METRO_TRIPS, STOPS, build, hms, make_feed
 
 REPO = Path(__file__).resolve().parents[1]
 
@@ -62,6 +62,43 @@ def test_plan_trip_k_limits_the_list(tiny_graph, capsys):
     assert plan_trip.main(ARGS + ["--k", "2"]) == 0
     itineraries = printed_json(capsys.readouterr().out)
     assert [it["legs"][0]["route_short_name"] for it in itineraries] == ["1", "2"]
+
+
+METRO_ARGS = ["--from", "10000", "--to", "10006", "--date", "2026-11-13", "--time", "08:00"]
+
+
+@pytest.mark.parametrize(
+    ("flags", "transfers"), [([], [1, 1, 0]), (["--keep-dominated"], [1, 2, 1])]
+)
+def test_plan_trip_drops_same_arrival_dominated_itineraries(monkeypatch, capsys, flags, transfers):
+    """SFU -> Metrotown at 08:00: by default the 2-transfer itinerary that also arrives 8:58 is
+    left out; --keep-dominated keeps it."""
+    g = build(make_feed(METRO_STOPS, METRO_TRIPS))
+    monkeypatch.setattr(plan_trip, "load_graph", lambda cfg, root, day: (g, True))
+    assert plan_trip.main(METRO_ARGS + ["--exact-stop", "--k", "3"] + flags) == 0
+    itineraries = printed_json(capsys.readouterr().out)
+    assert [it["n_transfers"] for it in itineraries] == transfers
+    assert itineraries[0]["legs"][-1]["scheduled_arrival"][11:16] == "08:58"
+
+
+def test_plan_trip_data_root_reads_static_and_models_there(tmp_path, monkeypatch, capsys):
+    """--data-root points the static GTFS lookup at DIR/static and the model search at
+    DIR/models; without it the repo's data/ folder is used."""
+    seen = []
+    g = build(make_feed(STOPS, FIVE_WAYS))
+
+    def fake_load(cfg, root, day):
+        seen.append(Path(root) / cfg["paths"]["static_dir"])
+        return g, True
+
+    monkeypatch.setattr(plan_trip, "load_graph", fake_load)
+    assert plan_trip.main(ARGS + ["--data-root", str(tmp_path)]) == 0
+    assert plan_trip.main(ARGS) == 0
+    assert seen == [tmp_path.resolve() / "static", REPO / "data" / "static"]
+    capsys.readouterr()
+    assert plan_trip.main(ARGS + ["--data-root", str(tmp_path), "--cost", "median"]) == 1
+    err = " ".join(capsys.readouterr().err.split())
+    assert "needs a trained quantile model" in err and str(tmp_path / "models") in err
 
 
 def test_plan_trip_unknown_stop_exits_1(tiny_graph, capsys):
@@ -139,3 +176,65 @@ def test_check_diversity_rejects_weekend():
     """The check is for weekday service."""
     with pytest.raises(SystemExit):
         check_diversity.parse_args(["--date", "2026-11-14"])
+
+
+def test_plan_trip_deadline_prints_reliability_and_latest_safe_departure(
+    tiny_graph, monkeypatch, capsys, tmp_path
+):
+    """--deadline: itineraries ranked by p_on_time with the Monte Carlo fields, the latest safe
+    departure, and --json-out with the whole result. No delays here, so every on-time
+    itinerary has p_on_time 1; the last on-time bus is route 4 at 8:05, so with the default
+    2-minute origin buffer one must be at the stop by 8:03. The cache goes under the data root."""
+    import numpy as np
+
+    from transit.decision import montecarlo
+    from transit.planner import delays
+
+    feed = make_feed(STOPS, FIVE_WAYS)
+    st = delays.planner_stop_times(
+        feed, tiny_graph.service_date, set(feed.routes["route_id"]), set()
+    )
+    timetable = montecarlo.build_timetable(st, np.zeros((len(st), 5)))
+    monkeypatch.setattr(delays, "find_model", lambda models_dir, path: Path("stub.json"))
+    cache_dirs = []
+
+    def fake_load(cfg, root, day, path, cache_dir=None):
+        cache_dirs.append(cache_dir)
+        return timetable
+
+    monkeypatch.setattr(montecarlo, "load_timetable", fake_load)
+    out_json = tmp_path / "mc.json"
+    argv = ARGS + ["--exact-stop", "--deadline", "08:29", "--json-out", str(out_json)]
+    argv += ["--data-root", str(tmp_path / "root")]
+    assert plan_trip.main(argv) == 0
+    out = capsys.readouterr().out
+    itineraries = printed_json(out)
+    assert [it["p_on_time"] for it in itineraries][:3] == [1.0, 1.0, 1.0]
+    assert [it["legs"][0]["route_short_name"] for it in itineraries][:3] == ["1", "2", "4"]
+    assert "P(arrive by 08:29) = 100.0%" in out and "transfer 2 -> 3 at Stop X missed 0.0%" in out
+    assert "latest safe departure: be at Stop O by 08:03 for the 4 scheduled at 08:05" in out
+    assert cache_dirs == [tmp_path / "root" / "cache"]
+    record = json.loads(out_json.read_text())
+    safe = record["latest_safe_departure"]
+    assert safe["departure"] == safe["be_at_stop_by"] == "08:03"
+    assert safe["first_vehicle"] == {
+        "route": "4",
+        "stop_name": "Stop O",
+        "scheduled_departure": "08:05",
+    }
+    assert safe["origin_buffer_s"] == 120 and record["query"]["origin_buffer_s"] == 120
+    assert record["query"]["deadline"] == "08:29" and set(record["runtime_s"]) == {
+        "load_s",
+        "plan_and_monte_carlo_s",
+        "latest_safe_departure_s",
+    }
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [["--deadline", "07:00"], ["--confidence", "0"], ["--confidence", "1.2"], ["--scenarios", "0"]],
+)
+def test_plan_trip_rejects_bad_monte_carlo_options(bad):
+    """A deadline before the departure, a confidence outside (0, 1] or no scenarios is refused."""
+    with pytest.raises(SystemExit):
+        plan_trip.parse_args(ARGS + bad)

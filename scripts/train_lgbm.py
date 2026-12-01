@@ -60,7 +60,8 @@ def format_results(days: SplitDays, n_train: int, n_test: int, model, scores: di
     lines = days.header_lines(n_train, n_test)
     lines.append(
         f"  early stopping on {model.early_stopping} ({model.n_valid:,} rows); "
-        f"best iteration {model.best_iteration}"
+        f"best iteration {model.best_iteration} of at most {lgbm.NUM_BOOST_ROUND}"
+        + (" (CAP REACHED: early stopping did not trigger)" if model.hit_cap else "")
     )
     lines += ["", f"  {'model (scored part)':<26}{'MAE (s)':>10}{'median AE (s)':>16}"]
     for name, s in scores.items():

@@ -120,13 +120,22 @@ def test_repo_splits_keep_fixed_windows_and_mark_smoke():
     splits = sp.load_splits(REPO / "configs" / "splits.yaml")
     m1 = sp.resolve_split(splits, "milestone1", REPO / "nonexistent")
     assert (m1["train"][0], m1["train"][-1], len(m1["train"])) == (
-        date(2026, 10, 11),
-        date(2026, 10, 24),
-        14,
+        date(2026, 11, 14),
+        date(2026, 11, 23),
+        10,
     )
-    assert (m1["test"][0], m1["test"][-1]) == (date(2026, 10, 25), date(2026, 10, 31))
+    assert (m1["test"][0], m1["test"][-1]) == (date(2026, 11, 24), date(2026, 11, 25))
     final = sp.resolve_split(splits, "final", REPO / "nonexistent")
     assert set(final) == {"train", "calibration", "held_out_test"}
+    assert final["train"] == m1["train"]
+    assert (final["calibration"][0], final["calibration"][-1]) == (
+        date(2026, 11, 24),
+        date(2026, 11, 25),
+    )
+    assert (final["held_out_test"][0], final["held_out_test"][-1]) == (
+        date(2026, 11, 26),
+        date(2026, 11, 28),
+    )
     assert sp.is_pipeline_test(splits, "smoke")
     assert not sp.is_pipeline_test(splits, "milestone1")
 
@@ -199,7 +208,7 @@ def test_describe_days():
 
 # --- final split: calibration by default, held_out_test only with --final -------------------
 
-HELD_OUT_DAY = date(2026, 11, 16)  # inside final.held_out_test in configs/splits.yaml
+HELD_OUT_DAY = date(2026, 11, 27)  # inside final.held_out_test in configs/splits.yaml
 
 
 def spy_on_data(monkeypatch) -> list[date]:
@@ -222,22 +231,22 @@ def spy_on_data(monkeypatch) -> list[date]:
 
 def test_final_split_never_reads_held_out_test_without_final_flag(tmp_path, monkeypatch, capsys):
     """--split final asks for train and calibration days only, and prints no held-out warning."""
-    touch_labels(tmp_path, "2026-10-20", "2026-11-10", HELD_OUT_DAY.isoformat())
+    touch_labels(tmp_path, "2026-11-17", "2026-11-24", HELD_OUT_DAY.isoformat())
     seen = spy_on_data(monkeypatch)
     assert run_baseline.main(["--split", "final", "--data-root", str(tmp_path)], root=REPO) == 0
     assert seen and HELD_OUT_DAY not in seen
-    assert set(seen) == {date(2026, 10, 20), date(2026, 11, 10)}
+    assert set(seen) == {date(2026, 11, 17), date(2026, 11, 24)}
     out, err = capsys.readouterr()
     assert "calibration" in out and "held_out_test" not in out and "WARNING" not in out + err
 
 
 def test_final_flag_scores_held_out_test_with_a_loud_warning(tmp_path, monkeypatch, capsys):
     """--split final --final scores on held_out_test and warns on stdout and stderr."""
-    touch_labels(tmp_path, "2026-10-20", "2026-11-10", HELD_OUT_DAY.isoformat())
+    touch_labels(tmp_path, "2026-11-17", "2026-11-24", HELD_OUT_DAY.isoformat())
     seen = spy_on_data(monkeypatch)
     argv = ["--split", "final", "--final", "--data-root", str(tmp_path)]
     assert run_baseline.main(argv, root=REPO) == 0
-    assert HELD_OUT_DAY in seen and date(2026, 11, 10) not in seen
+    assert HELD_OUT_DAY in seen and date(2026, 11, 24) not in seen
     out, err = capsys.readouterr()
     assert "WARNING: --final scores on held_out_test" in err
     assert "WARNING: --final scores on held_out_test" in out
@@ -246,8 +255,8 @@ def test_final_flag_scores_held_out_test_with_a_loud_warning(tmp_path, monkeypat
 
 def test_final_split_end_to_end_skips_a_corrupt_held_out_file(data_root, write_labels, capsys):
     """Real run: an unreadable held_out_test labels file is never opened without --final."""
-    write_labels(data_root, date(2026, 10, 20), {("T1", 1): 60, ("T1", 3): 120})
-    write_labels(data_root, date(2026, 11, 10), {("T1", 1): 0, ("T1", 7): 30})
+    write_labels(data_root, date(2026, 11, 17), {("T1", 1): 60, ("T1", 3): 120})
+    write_labels(data_root, date(2026, 11, 24), {("T1", 1): 0, ("T1", 7): 30})
     (data_root / "labels" / f"{HELD_OUT_DAY}.parquet").write_bytes(b"not a parquet file")
     assert run_baseline.main(["--split", "final", "--data-root", str(data_root)], root=REPO) == 0
     assert not (data_root / "features" / f"{HELD_OUT_DAY}.parquet").exists()

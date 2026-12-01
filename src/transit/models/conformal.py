@@ -13,6 +13,9 @@ calibrated interval covers a new row with probability at least 1 - a.
 This is done separately for the 90% interval (q05, q95) and the 50% interval (q25, q75); q50 is
 left unchanged, and rows are sorted again so the five quantiles never cross. The calibration rows
 must not overlap the rows the quantile models were fitted on, and are never test or held-out rows.
+
+The model can also carry the empirical tails beyond [q05, q95] (transit.models.tails), fitted on
+calibration rows with fit_tails and saved in the same JSON; the Monte Carlo samples from them.
 """
 
 from __future__ import annotations
@@ -25,6 +28,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+from transit.models import tails as tail_model
 from transit.models.quantile import (
     QUANTILE_COLUMNS,
     QUANTILES,
@@ -91,6 +95,7 @@ class ConformalQuantiles:
     adjustments: dict[str, float]
     n_calibration: int
     calibration_data: str
+    tails: tail_model.TailExceedances | None = None
 
     def predict_raw(self, features: pd.DataFrame) -> np.ndarray:
         """Return (n, 5) uncalibrated quantiles, sorted within each row."""
@@ -108,6 +113,12 @@ class ConformalQuantiles:
         """Return (n, 5) calibrated quantiles in seconds, non-decreasing within each row."""
         return self.adjust(self.predict_raw(features))
 
+    def fit_tails(self, rows: pd.DataFrame) -> tail_model.TailExceedances:
+        """Fit and keep the delay tails past the calibrated q05 and q95 on rows (features +
+        delay_s, calibration rows only); return them."""
+        self.tails = tail_model.fit_tails(rows["delay_s"].to_numpy(np.float64), self.predict(rows))
+        return self.tails
+
     def save(self, folder: Path, stem: str, extra: dict) -> Path:
         """Write the boosters and folder/<stem>.json (settings, adjustments, extra); return it."""
         folder = Path(folder)
@@ -121,6 +132,7 @@ class ConformalQuantiles:
             "conformal_adjustment_s": self.adjustments,
             "n_calibration_rows": self.n_calibration,
             "calibration_data": self.calibration_data,
+            tail_model.RECORD_KEY: None if self.tails is None else self.tails.to_record(),
             **extra,
         }
         path = folder / f"{stem}.json"
@@ -133,11 +145,13 @@ class ConformalQuantiles:
         json_path = Path(json_path)
         record = json.loads(json_path.read_text(encoding="utf-8"))
         models = QuantileModels.load(json_path.parent, record["model_files"], record)
+        tails = record.get(tail_model.RECORD_KEY)
         return cls(
             models,
             {k: float(v) for k, v in record["conformal_adjustment_s"].items()},
             int(record["n_calibration_rows"]),
             record["calibration_data"],
+            None if tails is None else tail_model.TailExceedances.from_record(tails),
         )
 
 

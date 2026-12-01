@@ -10,7 +10,13 @@ Penalty method (k_paths_penalty):
      repeat a kept path's (route, board stop, alight stop) legs. A repeat that arrives earlier,
      or as early with less walking, replaces the kept version. Its segments are penalised again
      either way.
-  4. Stop at k kept paths or after max_searches searches.
+  4. Dominance rule (applied after the duplicate rule): drop a kept itinerary if another kept
+     one arrives at the same time (the same expected time in median mode) with no more
+     transfers and no more walking seconds, and is strictly better on at least one of the two
+     (dominates). Itineraries arriving at different times are never compared. A dropped
+     itinerary does not count towards k, so the search goes on to backfill; its segments are
+     still penalised.
+  5. Stop at k kept paths or after max_searches searches.
 
 Penalty factors are >= 1, so they only ever raise costs: the penalised cost of any path is at
 least its true travel time, and the straight-line heuristic (distance / fastest edge speed),
@@ -22,7 +28,11 @@ Fallback (k_paths_yen): if fewer than k distinct paths come back, or two kept pa
 sequence of routes (they differ only by where the transfers happen), Yen's k-shortest paths runs
 on the same graph and the more diverse set wins (ties keep the penalty set). Yen's deviates
 ("spurs") at every state except mid-ride ones (getting off earlier changes only the transfer
-stop), and stops after max_paths paths or max_spurs spur searches.
+stop), and stops after max_paths paths or max_spurs spur searches. With the dominance rule on,
+Yen's applies it too and keeps generating paths until k survive it (within the same limits).
+
+k_paths and plan_k apply the dominance rule by default (dominance=False turns it off);
+k_paths_penalty and k_paths_yen leave it off unless asked.
 
 plan_k returns planner-contract itineraries (docs/contracts.md) and the method used.
 """
@@ -38,6 +48,7 @@ from zoneinfo import ZoneInfo
 import numpy as np
 
 from transit.planner.astar import (
+    MIN_TRANSFER_S,
     NoPathError,
     Path,
     endpoints,
@@ -126,6 +137,34 @@ def distinct(graph: Graph, paths: list[Path]) -> list[Path]:
     return _sort(kept)
 
 
+def criteria(path: Path) -> tuple[int, int]:
+    """Return (transfers, walk seconds) for the dominance rule; lower is better."""
+    boardings, walk_s = path.tiebreak
+    return max(boardings - 1, 0), walk_s
+
+
+def dominates(p: Path, q: Path) -> bool:
+    """True if p arrives at the same time as q (the expected time in median mode) with no more
+    transfers and no more walking, and is strictly better on at least one of the two.
+
+    Itineraries arriving at different times never dominate each other.
+    """
+    a, b = criteria(p), criteria(q)
+    return p.arrival == q.arrival and a != b and all(x <= y for x, y in zip(a, b, strict=True))
+
+
+def non_dominated(paths: list[Path]) -> list[Path]:
+    """Return the paths no other path in the list dominates, in their original order."""
+    return [q for q in paths if not any(dominates(p, q) for p in paths)]
+
+
+def keep(graph: Graph, paths: list[Path], dominance: bool) -> list[Path]:
+    """Return the distinct itineraries among paths, minus dominated ones when dominance is on,
+    sorted by arrival."""
+    kept = distinct(graph, paths)
+    return non_dominated(kept) if dominance else kept
+
+
 def diversity(graph: Graph, paths: list[Path]) -> tuple[int, int, int]:
     """Return (distinct route sequences, distinct routes used, distinct itineraries): higher is
     more diverse. Itineraries are distinct by same_itinerary."""
@@ -160,9 +199,13 @@ def k_paths_penalty(
     k: int = DEFAULT_K,
     penalty: float = DEFAULT_PENALTY,
     max_searches: int = MAX_SEARCHES,
+    dominance: bool = False,
+    min_transfer_s: int = MIN_TRANSFER_S,
 ) -> tuple[list[Path], int]:
     """Return (up to k distinct paths sorted by true arrival, searches run).
 
+    With dominance on, a path dominated by another kept path (see dominates) is dropped after
+    the duplicate rule and the search continues, within max_searches, to fill its place.
     Raises ValueError if penalty < 1 (it would break the heuristic's admissibility) and
     NoPathError if even the first search finds nothing.
     """
@@ -174,11 +217,21 @@ def k_paths_penalty(
     kept: list[Path] = []
     searches = 0
     while len(kept) < k and searches < max_searches:
-        path = find_path(graph, origins, goals, depart_s, ride_factor=edge_factor)
+        path = find_path(
+            graph,
+            origins,
+            goals,
+            depart_s,
+            ride_factor=edge_factor,
+            min_transfer_s=min_transfer_s,
+        )
         searches += 1
-        duplicate = not add_distinct(graph, kept, path)
+        added = add_distinct(graph, kept, path)
+        if dominance:
+            kept[:] = non_dominated(kept)
+            added = added and any(p is path for p in kept)
         used = {int(segments[key[1]]) for key, _ in path.trans if key[0] == "ride"}
-        if duplicate and (penalty == 1 or not used):
+        if not added and (penalty == 1 or not used):
             break  # the next search would return the same path again
         for segment in used:
             segment_factor[segment] = segment_factor.get(segment, 1.0) * penalty
@@ -216,22 +269,25 @@ def k_paths_yen(
     k: int = DEFAULT_K,
     max_paths: int = MAX_YEN_PATHS,
     max_spurs: int = MAX_YEN_SPURS,
+    dominance: bool = False,
+    min_transfer_s: int = MIN_TRANSFER_S,
 ) -> list[Path]:
     """Return up to k paths with distinct ride legs from Yen's k-shortest paths (true times).
 
     Yen's generates paths in order of arrival time; ones that repeat an earlier itinerary
     (same_itinerary) are generated (they are needed to continue) but only the best version of
-    each itinerary is returned. It stops after max_paths paths or
-    max_spurs spur searches, whichever comes first.
+    each itinerary is returned. With dominance on, dominated itineraries are dropped as well and
+    do not count towards k. It stops after max_paths paths or max_spurs spur searches, whichever
+    comes first.
     """
-    first = find_path(graph, origins, goals, depart_s)
+    first = find_path(graph, origins, goals, depart_s, min_transfer_s=min_transfer_s)
     accepted = [first]
     candidates: list[tuple] = []
     queued = {first.keys}
     tie = count()
     spurs = 0
     while len(accepted) < max_paths and spurs < max_spurs:
-        if len(distinct(graph, accepted)) >= k:
+        if len(keep(graph, accepted, dominance)) >= k:
             break
         prev = accepted[-1]
         for i in _spur_points(prev):
@@ -247,7 +303,15 @@ def k_paths_yen(
             }
             start = None if i == 0 else (spur_state, *prev.info[i])
             try:
-                spur = find_path(graph, origins, goals, depart_s, banned=banned, start=start)
+                spur = find_path(
+                    graph,
+                    origins,
+                    goals,
+                    depart_s,
+                    banned=banned,
+                    start=start,
+                    min_transfer_s=min_transfer_s,
+                )
             except NoPathError:
                 continue
             if i == 0:
@@ -264,7 +328,7 @@ def k_paths_yen(
         if not candidates:
             break
         accepted.append(heapq.heappop(candidates)[3])
-    return distinct(graph, accepted)[:k]
+    return keep(graph, accepted, dominance)[:k]
 
 
 def k_paths(
@@ -275,13 +339,23 @@ def k_paths(
     k: int = DEFAULT_K,
     penalty: float = DEFAULT_PENALTY,
     max_searches: int = MAX_SEARCHES,
+    dominance: bool = True,
+    min_transfer_s: int = MIN_TRANSFER_S,
 ) -> KPaths:
-    """Return up to k distinct paths: the penalty method, or Yen's when that is more diverse."""
-    paths, searches = k_paths_penalty(graph, origins, goals, depart_s, k, penalty, max_searches)
+    """Return up to k distinct paths: the penalty method, or Yen's when that is more diverse.
+
+    With dominance on (the default), no returned path is dominated by another (see dominates);
+    both methods keep searching, within their limits, to replace the ones dropped.
+    """
+    paths, searches = k_paths_penalty(
+        graph, origins, goals, depart_s, k, penalty, max_searches, dominance, min_transfer_s
+    )
     weak = len(paths) < k or diversity(graph, paths)[0] < len(paths)
     if not weak:
         return KPaths(paths, "penalty", searches, yen_tried=False)
-    yen = k_paths_yen(graph, origins, goals, depart_s, k)
+    yen = k_paths_yen(
+        graph, origins, goals, depart_s, k, dominance=dominance, min_transfer_s=min_transfer_s
+    )
     if diversity(graph, yen) > diversity(graph, paths):
         return KPaths(yen, "yen", searches, yen_tried=True)
     return KPaths(paths, "penalty", searches, yen_tried=True)
@@ -308,8 +382,12 @@ def plan_k(
     tz: ZoneInfo | None = None,
     whole_station: bool = True,
     scheduled_times=None,
+    dominance: bool = True,
+    min_transfer_s: int = MIN_TRANSFER_S,
 ) -> PlanResult:
     """Plan up to k distinct itineraries and return them as planner-contract dicts.
+
+    dominance=False also keeps itineraries another one beats on arrival, transfers and walking.
 
     scheduled_times (median mode) maps a path's to_legs list to one (scheduled departure,
     scheduled arrival) pair per leg; the graph's times are then expected times. Raises
@@ -319,7 +397,16 @@ def plan_k(
     origins, goals = endpoints(graph, origin_code, destination_code, whole_station)
     started = time.perf_counter()
     try:
-        found = k_paths(graph, origins, goals, depart_s, k, penalty)
+        found = k_paths(
+            graph,
+            origins,
+            goals,
+            depart_s,
+            k,
+            penalty,
+            dominance=dominance,
+            min_transfer_s=min_transfer_s,
+        )
     except NoPathError as exc:
         raise no_path_error(graph, origin_code, destination_code, depart_s, tz, exc) from None
     itineraries = []

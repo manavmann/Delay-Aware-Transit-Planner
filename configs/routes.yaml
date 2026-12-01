@@ -60,6 +60,7 @@ planner:
   max_walk_m: 400
   walk_speed_mps: 1.2
   transfer_buffer_s: 60
+  min_transfer_s: 120 # least time from getting off one vehicle to boarding another
   timezone: America/Vancouver
   cache_dir: data/cache/planner
 

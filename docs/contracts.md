@@ -139,7 +139,10 @@ Output: a pandas DataFrame with the **same index** as `rows` and these float64 c
 
 The models are built by `scripts/train_quantile.py`, which writes
 `<data root>/models/quantile_<split>_<scored part>.json` and one booster file per quantile
-(`..._q05.txt` to `..._q95.txt`) next to it.
+(`..._q05.txt` to `..._q95.txt`) next to it. The JSON also holds `tail_exceedances`: how far real
+delays in the calibration window went past each row's calibrated q95 and below its q05, as an
+inverse CDF on 1,001 points (`transit.models.tails`); the Monte Carlo draws beyond q05 and q95
+from it. It is null in models trained before it was added.
 
 ## planner output
 
@@ -148,8 +151,12 @@ in median mode), each in the format below. Produced by `transit.planner.kpaths.p
 printed by `scripts/plan_trip.py`. No two itineraries ride the same sequence of trip_ids (even
 if they board or alight at different stops), and no two have the same sequence of (route, board
 stop, alight stop) legs; of two such repeats the earlier-arriving one is kept, then the one with
-less walking. Fewer than k come back when the network does not offer k different ways. `transit.planner.astar.plan` still returns the single fastest
-itinerary in the same format.
+less walking. Of itineraries arriving at the same time (the same expected time in median mode),
+one with at least as many transfers and at least as much walking as another, and more of either,
+is left out (`plan_k(..., dominance=False)` or `plan_trip.py --keep-dominated` keeps it).
+Itineraries arriving at different times are all kept. Fewer than k come back when the network
+does not offer k different ways.
+`transit.planner.astar.plan` still returns the single fastest itinerary in the same format.
 
 `--cost schedule` (default) plans on scheduled times. `--cost median` plans on expected times:
 every bus arrival and departure shifted by the delay model's predicted median (`q50` from
@@ -189,8 +196,22 @@ every bus arrival and departure shifted by the delay model's predicted median (`
 | legs | array | in travel order; see below |
 | total_travel_time_s | int | final arrival minus requested_departure, in seconds (includes the first wait); median mode uses the expected final arrival |
 | n_transfers | int | number of ride legs minus 1 (0 for a one-seat ride); walks are not counted |
-| p_on_time | number or null | probability of arriving on time; null until the delay model is used |
-| arrival_quantiles | object or null | arrival-time quantiles; null until the delay model is used |
+| p_on_time | number or null | P(arrival <= deadline) from the Monte Carlo (`plan_trip.py --deadline`, `transit.decision.reliable.plan_reliable`); null without a deadline |
+| arrival_quantiles | object or null | `{"p05", "p50", "p95"}`: simulated arrival times (ISO 8601; null for a share of scenarios that never arrive); null without a deadline |
+
+With a deadline, each itinerary also has these fields, and the list is ranked by p_on_time, then
+by median arrival (instead of by arrival). After ranking, an itinerary with more than 2 transfers
+above the top-ranked one's, or whose median simulated arrival is more than 30 minutes after the
+top-ranked one's, is left out (`plan_reliable(..., max_extra_transfers=, max_later_s=)`,
+`plan_trip.py --max-extra-transfers N --max-later MIN`; None or a negative value keeps all), so
+fewer than k may come back:
+
+| field | type | notes |
+|---|---|---|
+| deadline | string (ISO 8601) | the arrive-by time p_on_time refers to |
+| p_miss_first_vehicle | number | share of scenarios where the planned first vehicle leaves before the rider is there |
+| transfer_risks | array | one per transfer: `at_stop_name`, `from_route`, `to_route`, `p_miss` (share of scenarios where the planned connection is missed and a later trip of the route is taken) |
+| p_never_arrives | number | share of scenarios with no later trip to fall back on |
 
 Each leg:
 

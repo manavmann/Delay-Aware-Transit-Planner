@@ -18,7 +18,7 @@ spec = importlib.util.spec_from_file_location("train_lgbm", REPO / "scripts" / "
 train_lgbm = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(train_lgbm)
 
-HELD_OUT_DAY = date(2026, 11, 16)  # inside final.held_out_test in configs/splits.yaml
+HELD_OUT_DAY = date(2026, 11, 27)  # inside final.held_out_test in configs/splits.yaml
 
 
 def make_features(days, per_day: int = 240) -> pd.DataFrame:
@@ -103,6 +103,18 @@ def test_fit_passes_only_training_rows_to_lightgbm(monkeypatch):
     assert (model.n_fit, model.n_valid) == (480, 240)
 
 
+def test_round_cap_is_3000_and_a_capped_fit_is_flagged(monkeypatch):
+    """Early stopping normally ends well before the 3000-round cap; a fit that runs to the cap
+    reports hit_cap (shown in the script output and saved in the settings)."""
+    assert lgbm.NUM_BOOST_ROUND == 3000
+    model = lgbm.fit(make_features(TRAIN_DAYS))
+    assert model.best_iteration < lgbm.NUM_BOOST_ROUND and not model.hit_cap
+    monkeypatch.setattr(lgbm, "NUM_BOOST_ROUND", 3)
+    capped = lgbm.fit(make_features(TRAIN_DAYS))
+    assert capped.best_iteration == 3 and capped.hit_cap
+    assert capped.settings()["hit_cap"] is True and capped.settings()["num_boost_round_max"] == 3
+
+
 # --- no live inputs ------------------------------------------------------------------------
 
 
@@ -180,11 +192,11 @@ def spy_on_data(monkeypatch) -> list[date]:
 
 def test_final_split_never_reads_held_out_test_without_final_flag(tmp_path, monkeypatch, capsys):
     """--split final trains on train and scores on calibration; held_out_test is never read."""
-    touch_labels(tmp_path, "2026-10-20", "2026-10-21", "2026-11-10", HELD_OUT_DAY.isoformat())
+    touch_labels(tmp_path, "2026-11-17", "2026-11-18", "2026-11-24", HELD_OUT_DAY.isoformat())
     seen = spy_on_data(monkeypatch)
     assert train_lgbm.main(["--split", "final", "--data-root", str(tmp_path)], root=REPO) == 0
     assert HELD_OUT_DAY not in seen
-    assert set(seen) == {date(2026, 10, 20), date(2026, 10, 21), date(2026, 11, 10)}
+    assert set(seen) == {date(2026, 11, 17), date(2026, 11, 18), date(2026, 11, 24)}
     out, err = capsys.readouterr()
     assert "calibration" in out and "WARNING" not in out + err
     assert (tmp_path / "models" / "lgbm_final_calibration.txt").is_file()
@@ -192,7 +204,7 @@ def test_final_split_never_reads_held_out_test_without_final_flag(tmp_path, monk
 
 def test_final_flag_scores_held_out_test_with_a_loud_warning(tmp_path, monkeypatch, capsys):
     """--split final --final scores held_out_test and prints the banner on stdout and stderr."""
-    touch_labels(tmp_path, "2026-10-20", "2026-10-21", HELD_OUT_DAY.isoformat())
+    touch_labels(tmp_path, "2026-11-17", "2026-11-18", HELD_OUT_DAY.isoformat())
     seen = spy_on_data(monkeypatch)
     argv = ["--split", "final", "--final", "--data-root", str(tmp_path)]
     assert train_lgbm.main(argv, root=REPO) == 0
@@ -211,7 +223,7 @@ def test_final_flag_rejected_for_other_splits():
 
 def test_early_stopping_in_the_script_never_sees_test_days(tmp_path, monkeypatch):
     """The rows passed to early_stopping_split, and both slices, are training days only."""
-    touch_labels(tmp_path, "2026-10-20", "2026-10-21", "2026-10-25")
+    touch_labels(tmp_path, "2026-11-17", "2026-11-18", "2026-11-24")
     spy_on_data(monkeypatch)
     recorded = {}
     real_split = lgbm.early_stopping_split
@@ -224,23 +236,23 @@ def test_early_stopping_in_the_script_never_sees_test_days(tmp_path, monkeypatch
 
     monkeypatch.setattr(lgbm, "early_stopping_split", spy)
     assert train_lgbm.main(["--split", "milestone1", "--data-root", str(tmp_path)], root=REPO) == 0
-    assert recorded["input"] == {date(2026, 10, 20), date(2026, 10, 21)}
-    assert recorded["valid"] == {date(2026, 10, 21)}
+    assert recorded["input"] == {date(2026, 11, 17), date(2026, 11, 18)}
+    assert recorded["valid"] == {date(2026, 11, 18)}
 
 
 def test_script_prints_comparison_and_saves_model(tmp_path, monkeypatch, capsys):
     """Table has the three models, the improvement and importances; model + JSON are saved."""
-    touch_labels(tmp_path, "2026-10-20", "2026-10-21", "2026-10-25")
+    touch_labels(tmp_path, "2026-11-17", "2026-11-18", "2026-11-24")
     spy_on_data(monkeypatch)
     assert train_lgbm.main(["--split", "milestone1", "--data-root", str(tmp_path)], root=REPO) == 0
     out = capsys.readouterr().out
     for text in ("always 0 delay", "historical average", "LightGBM (L1)", "LightGBM vs baseline"):
         assert text in out
-    assert "top features (gain)" in out
+    assert "top features (gain)" in out and "of at most 3000" in out
     record = json.loads((tmp_path / "models" / "lgbm_milestone1_test.json").read_text())
     assert record["settings"]["params"]["objective"] == "l1"
     assert record["settings"]["params"]["seed"] == lgbm.SEED
-    assert record["scored_days"] == ["2026-10-25"]
+    assert record["scored_days"] == ["2026-11-24"]
     assert set(record["scores_s"]) == {"always 0 delay", "historical average", "LightGBM (L1)"}
     saved = lgb.Booster(model_file=str(tmp_path / "models" / "lgbm_milestone1_test.txt"))
     assert saved.feature_name() == list(fb.FEATURE_COLUMNS)

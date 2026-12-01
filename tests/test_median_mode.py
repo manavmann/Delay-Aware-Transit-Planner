@@ -52,7 +52,7 @@ def median_graph(model, trips=FIVE_WAYS, rail=()):
     return delays.build_median_graph(feed, FRI, bus_ids, rail_ids, stops, transfers, model)
 
 
-def plan(mg, k=5):
+def plan(mg, k=5, dominance=True):
     """Plan O -> D at 7:58 on the median graph with scheduled times mapped back."""
     return kpaths.plan_k(
         mg.graph,
@@ -63,6 +63,7 @@ def plan(mg, k=5):
         tz=TZ,
         whole_station=False,
         scheduled_times=mg.scheduled_times,
+        dominance=dominance,
     )
 
 
@@ -90,6 +91,29 @@ def test_median_mode_can_reorder_itineraries():
     firsts = [it["legs"][0]["route_short_name"] for it in result.itineraries]
     assert firsts == ["2", "4", "1"]
     assert result.itineraries[2]["legs"][0]["expected_arrival"][11:16] == "08:30"
+
+
+# Route 1 arrives 8:20; route 2 then route 3 at X arrives 8:18 on the schedule.
+TIE_TRIPS = [
+    ("A1", "1", [("O", "8:00"), ("D", "8:20")]),
+    ("B", "2", [("O", "8:02"), ("X", "8:10")]),
+    ("C", "3", [("X", "8:12"), ("D", "8:18")]),
+]
+
+
+def test_dominance_compares_expected_arrivals_in_median_mode():
+    """A +2 min median on route 3 at D makes both ways expected at 8:20; the 1-transfer one is
+    then dominated. On the schedule (no shift) they arrive at different times and both stay."""
+    shifted = median_graph(StubModel({("R3", "D"): 120}), trips=TIE_TRIPS)
+    result = plan(shifted)
+    assert [it["legs"][0]["route_short_name"] for it in result.itineraries] == ["1"]
+    kept = plan(shifted, dominance=False)
+    assert [it["n_transfers"] for it in kept.itineraries] == [0, 1]
+    transfer = kept.itineraries[1]["legs"][-1]
+    assert transfer["scheduled_arrival"][11:16] == "08:18"
+    assert transfer["expected_arrival"][11:16] == "08:20"
+    unshifted = plan(median_graph(StubModel({}), trips=TIE_TRIPS))
+    assert [it["n_transfers"] for it in unshifted.itineraries] == [1, 0]
 
 
 def test_prediction_rows_are_planning_time_inputs_only():

@@ -201,13 +201,37 @@ def test_save_and_load_round_trip(calibrated, tmp_path):
     assert loaded.adjustments == calibrated.adjustments
 
 
+def test_tails_are_fitted_past_calibrated_q05_q95_and_saved_with_the_model(calibrated, tmp_path):
+    """fit_tails keeps how far real delays went past each row's calibrated q95 and below its
+    q05; the tails round-trip through save/load (and load_tails reads only the JSON)."""
+    from transit.models import tails as tm
+
+    rows = synthetic(CAL_DAYS, 2000, seed=2)
+    model = conformal.ConformalQuantiles(
+        calibrated.models, calibrated.adjustments, calibrated.n_calibration, "copy"
+    )
+    fitted = model.fit_tails(rows)
+    q, y = model.predict(rows), rows["delay_s"].to_numpy(float)
+    assert fitted.n_rows == len(rows)
+    assert fitted.n_upper == int((y > q[:, 4]).sum()) > 0
+    assert fitted.n_lower == int((y < q[:, 0]).sum()) > 0
+    assert fitted.upper[-1] == pytest.approx((y - q[:, 4]).max())
+    assert fitted.lower[-1] == pytest.approx((q[:, 0] - y).max())
+    path = model.save(tmp_path, "q_tails", {})
+    loaded = conformal.ConformalQuantiles.load(path)
+    assert np.allclose(loaded.tails.upper, fitted.upper, atol=0.05)
+    assert np.allclose(tm.load_tails(path).lower, fitted.lower, atol=0.05)
+    old = calibrated.save(tmp_path, "q_no_tails", {})  # a model without tails loads as None
+    assert conformal.ConformalQuantiles.load(old).tails is None and tm.load_tails(old) is None
+
+
 # --- scripts/train_quantile.py: calibration never reads test or held_out_test -----------------
 
-M1_TRAIN = [date(2026, 10, 20), date(2026, 10, 21)]
-M1_TEST = date(2026, 10, 25)
-FINAL_TRAIN = [date(2026, 10, 20), date(2026, 10, 21)]
-CALIBRATION = date(2026, 11, 10)
-HELD_OUT = date(2026, 11, 16)
+M1_TRAIN = [date(2026, 11, 17), date(2026, 11, 18)]
+M1_TEST = date(2026, 11, 24)
+FINAL_TRAIN = [date(2026, 11, 17), date(2026, 11, 18)]
+CALIBRATION = date(2026, 11, 24)
+HELD_OUT = date(2026, 11, 27)
 
 
 def touch_labels(root: Path, *days: date) -> None:
@@ -295,6 +319,27 @@ def test_final_flag_calibrates_on_calibration_and_scores_held_out(tmp_path, monk
     assert "WARNING: --final scores on held_out_test" in err
 
 
+def test_final_fits_tails_on_the_whole_calibration_window(tmp_path, monkeypatch, capsys):
+    """final: the delay tails use both halves of the calibration window (not train, not
+    held_out_test), are printed, and are saved in the model JSON."""
+    touch_labels(tmp_path, *FINAL_TRAIN, CALIBRATION, HELD_OUT)
+    spy(monkeypatch)
+    used = {}
+    real = conformal.ConformalQuantiles.fit_tails
+
+    def fit_tails(self, rows):
+        used["days"], used["n"] = set(rows["service_date"]), len(rows)
+        return real(self, rows)
+
+    monkeypatch.setattr(conformal.ConformalQuantiles, "fit_tails", fit_tails)
+    assert run(tmp_path, "--split", "final") == 0
+    assert used == {"days": {CALIBRATION}, "n": 300}  # spy reads 300 synthetic rows per call
+    assert "delay tails fitted on 300 calibration rows" in capsys.readouterr().out
+    record = json.loads((tmp_path / "models" / "quantile_final_calibration.json").read_text())
+    assert record["tail_exceedances"]["n_rows"] == 300
+    assert len(record["tail_exceedances"]["upper_s"]) == 1001
+
+
 def test_final_flag_without_calibration_labels_fails(tmp_path, monkeypatch, capsys):
     """final --final with no calibration-window labels stops instead of calibrating elsewhere."""
     touch_labels(tmp_path, *FINAL_TRAIN, HELD_OUT)
@@ -309,6 +354,7 @@ def test_report_lists_coverage_pinball_and_mae(tmp_path, monkeypatch, capsys):
     spy(monkeypatch)
     assert run(tmp_path, "--split", "milestone1") == 0
     out = capsys.readouterr().out
+    assert "best iteration (of at most 3000): q05 " in out
     for text in ("coverage before", "width before (s)", "pinball before (s)", "q05", "q95"):
         assert text in out
     for text in ("median quantile model (q50)", "historical average", "LightGBM point (L1)"):

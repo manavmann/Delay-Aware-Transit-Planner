@@ -91,6 +91,33 @@ FIVE_WAYS = [
 ]
 
 
+# SFU -> Metrotown at 08:00, as on the real network (2026-11-30). #1 rides the 145 from bay O to
+# Production P (8:08-8:29), walks to platform P2 and takes the Expo Line 8:35-8:58: 1 transfer,
+# one short platform walk. #2 walks to S2 (5 min 10 s) to catch the same 145 at 8:10, walks to
+# P2, rides the Millennium Line to Lougheed L (8:34-8:36) and the Expo Line from there
+# (8:38-8:58, the 2-minute minimum transfer): same arrival, 2 transfers, more walking. The
+# 144 + 110 via City Hall C (9:10, 1 transfer, no walk) and the one-seat route 50 (9:20) arrive
+# later. Stop codes 10000 (O) to 10006 (D).
+METRO_STOPS = {
+    "O": 0.0,
+    "S2": 0.0041,
+    "C": 0.03,
+    "P": 0.06,
+    "P2": 0.0603,
+    "L": 0.085,
+    "D": 0.12,
+}
+METRO_TRIPS = [
+    ("T145", "145", [("O", "8:08"), ("S2", "8:10"), ("P", "8:29")]),
+    ("EXPO1", "Expo", [("P2", "8:35"), ("D", "8:58")]),
+    ("MIL", "Millennium", [("P2", "8:34"), ("L", "8:36")]),
+    ("EXPO2", "Expo", [("L", "8:38"), ("D", "8:58")]),
+    ("T144", "144", [("O", "8:12"), ("C", "8:45")]),
+    ("T110", "110", [("C", "8:47"), ("D", "9:10")]),
+    ("T50", "50", [("O", "8:04"), ("D", "9:20")]),
+]
+
+
 def ends(g, origin="O", goal="D"):
     """Return ([origin index], [goal index]) for stop ids."""
     return [g.stop_ids.index(origin)], [g.stop_ids.index(goal)]

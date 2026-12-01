@@ -175,6 +175,9 @@ out of git), then:
 powershell -ExecutionPolicy Bypass -File scripts\pull_data.ps1
 ```
 
+Each missing date folder comes over as one `tar` stream through ssh (Windows 10+ ships both
+`ssh` and `tar`), which is much faster than copying its ~1,000 small files one at a time.
+
 Logs, when needed:
 
 ```powershell
