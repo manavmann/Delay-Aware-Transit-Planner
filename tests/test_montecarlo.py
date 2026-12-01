@@ -465,3 +465,28 @@ def test_latest_safe_departure_search_uses_the_penalty_method_with_k_3(monkeypat
     )
     assert found.departure_s == hms("8:28")
     assert ks and set(ks) == {reliable.SEARCH_K} and reliable.SEARCH_K == 3
+
+
+def test_a_ride_over_only_a_dwell_edge_is_left_out_of_the_legs():
+    """Boarding at a stop's arrival node and getting off at its departure node (a dwell edge)
+    moves nowhere: legs_from_path drops it, so the next ride starts from that stop."""
+    g = build(make_feed(STOPS, FIVE_WAYS))
+    o, x, d = (g.stop_ids.index(s) for s in ("O", "X", "D"))
+    b, c = g.trip_ids.index("B"), g.trip_ids.index("C")
+
+    class FakePath:
+        steps = [
+            ("ride", b, o, hms("8:02"), x, hms("8:10")),
+            ("ride", c, x, hms("8:11"), x, hms("8:12")),  # dwell only
+            ("ride", c, x, hms("8:12"), d, hms("8:25")),
+        ]
+
+    # Steps 2 and 3 are the same trip, so they merge into one leg X->D (kept).
+    legs = mc.legs_from_path(g, FakePath())
+    assert [(leg.trip_id, leg.from_stop, leg.to_stop) for leg in legs] == [
+        ("B", "O", "X"),
+        ("C", "X", "D"),
+    ]
+    FakePath.steps = FakePath.steps[:2] + [("walk", None, x, hms("8:12"), d, hms("8:40"))]
+    legs = mc.legs_from_path(g, FakePath())
+    assert [leg.kind for leg in legs] == ["ride", "walk"]

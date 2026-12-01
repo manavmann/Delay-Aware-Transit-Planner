@@ -12,13 +12,13 @@ from transit.models import tails as tm
 CURVE = np.array([-60.0, 0.0, 60.0, 120.0, 300.0])
 
 
-def make_tails(upper, lower, n_rows=100):
-    """TailExceedances from raw exceedances (None for a side with none)."""
+def make_tails(upper, lower, p_upper=0.05, p_lower=0.05):
+    """TailExceedances from raw exceedances (None for a side with none) with given tail shares
+    (default the nominal 5%, so the knots sit at 0.05 and 0.95)."""
     up = None if upper is None else tm.inverse_cdf(np.asarray(upper, float))
     lo = None if lower is None else tm.inverse_cdf(np.asarray(lower, float))
-    return tm.TailExceedances(
-        up, lo, n_rows, 0 if upper is None else len(upper), 0 if lower is None else len(lower)
-    )
+    n_up, n_lo = (0 if x is None else len(x) for x in (upper, lower))
+    return tm.TailExceedances(up, lo, 1000, n_up, n_lo, p_upper, p_lower)
 
 
 def test_exceedances_by_hand():
@@ -84,3 +84,48 @@ def test_side_without_exceedances_falls_back_to_linear_and_clipping_still_applie
     got = mc.quantile_delay(u, CURVE, t)
     assert got[0] == pytest.approx(mc.quantile_delay(u[:1], CURVE)[0])
     assert got[1] == mc.MAX_DELAY_S
+
+
+# --- tail probabilities from data ------------------------------------------------------------
+
+
+def test_tail_shares_are_the_observed_shares_and_round_trip():
+    """fit_tails stores the share of rows above q95 and below q05; they survive to_record /
+    from_record; a record without them (older model) derives them from the counts."""
+    q = np.tile(CURVE, (10, 1))
+    y = np.array([400.0, 500.0, 900.0, -100.0, 0.0, 10.0, 20.0, 30.0, 40.0, 50.0])
+    t = tm.fit_tails(y, q)
+    assert (t.p_upper, t.p_lower) == (0.3, 0.1)
+    record = json.loads(json.dumps(t.to_record()))
+    assert (record["p_upper"], record["p_lower"]) == (0.3, 0.1)
+    back = tm.TailExceedances.from_record(record)
+    assert (back.p_upper, back.p_lower) == (0.3, 0.1)
+    del record["p_upper"], record["p_lower"]
+    older = tm.TailExceedances.from_record(record)
+    assert (older.p_upper, older.p_lower) == (0.3, 0.1)
+    assert t.summary()["upper"]["share"] == 0.3
+
+
+def test_tail_levels_use_the_shares_capped_and_nominal_without_exceedances():
+    """The Monte Carlo tail masses are the observed shares, capped at MAX_TAIL_SHARE; a side
+    with no exceedances keeps the nominal 5%."""
+    t = make_tails(upper=[60.0], lower=[30.0], p_upper=0.074, p_lower=0.033)
+    assert (t.upper_level, t.lower_level) == (0.074, 0.033)
+    capped = make_tails(upper=[60.0], lower=None, p_upper=0.6, p_lower=0.0)
+    assert capped.upper_level == tm.MAX_TAIL_SHARE and capped.lower_level == tm.TAIL_LEVEL
+
+
+def test_q95_and_q05_sit_at_the_observed_tail_shares():
+    """With 7.4% of delays above q95 and 3.3% below q05, q95 is the 92.6th percentile and q05 the
+    3.3rd: the curve reaches q95 at u = 0.926 and q05 at u = 0.033, and 7.4% of uniform draws
+    land in the upper tail (3.3% in the lower one)."""
+    t = make_tails(upper=[600.0], lower=[30.0], p_upper=0.074, p_lower=0.033)
+    got = mc.quantile_delay(np.array([0.926, 0.033, 0.25, 0.75]), CURVE, t)
+    assert got == pytest.approx([300, -60, 0, 120])
+    between = mc.quantile_delay(np.array([(0.75 + 0.926) / 2]), CURVE, t)[0]
+    assert between == pytest.approx(210)  # halfway from q75 to q95
+    u = np.random.default_rng(1).random(200_000)
+    d = mc.quantile_delay(u, CURVE, t)
+    assert (d == 900).mean() == pytest.approx(0.074, abs=0.002)
+    assert (d == -90).mean() == pytest.approx(0.033, abs=0.002)
+    assert (np.diff(mc.quantile_delay(np.linspace(0, 1, 5001), CURVE, t)) >= 0).all()

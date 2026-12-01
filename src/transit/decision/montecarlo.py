@@ -5,11 +5,12 @@ For each itinerary we simulate N scenarios (default 1,000), vectorised with nump
 - Every bus trip gets one random quantile level u per scenario, held at all of its stops, so a
   late bus stays late along its route. The trip's delay at a stop is read from that stop's
   calibrated quantile curve (q05, q25, q50, q75, q95 from predict_delay_quantiles), linear
-  between the five points. Beyond q95 (u > 0.95) and below q05 (u < 0.05) the delay is drawn
-  from the empirical tails saved with the model (transit.models.tails: how far real delays went
-  past each calibration row's q95 or below its q05), by inverse CDF at the draw's position in the
-  tail, so it stays non-decreasing in u. A model without tails (older files) extends the end
-  segments linearly instead. Delays are clipped to the label range [-600 s, +3600 s]. SkyTrain
+  between the five points. The tails beyond q05 and q95 come from the model's calibration data
+  (transit.models.tails): their probability is the observed share of calibration delays below
+  q05 and above q95 (about 3.3% and 7.4% on the real data, not the nominal 5%), and a draw in a
+  tail is mapped, by inverse CDF, onto how far real delays went past that end, so delay stays
+  non-decreasing in u. A model without tails (older files) uses the nominal 5% and extends the
+  end segments linearly instead. Delays are clipped to the label range [-600 s, +3600 s]. SkyTrain
   and walking keep their schedule (the model is trained on bus arrivals only).
 - A trip never leaves its first stop early: the departure delay there is clipped at 0. The
   model never sees first stops (trip_origin labels are dropped because the feed only repeats the
@@ -68,27 +69,32 @@ MIN_DELAY_S, MAX_DELAY_S = -600.0, 3600.0  # same range as the labels
 def quantile_delay(
     u: np.ndarray, q: np.ndarray, tails: TailExceedances | None = None
 ) -> np.ndarray:
-    """Return the delay at quantile levels u from one curve q (5 values at LEVELS).
+    """Return the delay at quantile levels u from one curve q (q05, q25, q50, q75, q95).
 
-    Linear between the five points. Above q95 the delay is q95 plus the empirical upper
-    exceedance at tail position (u - 0.95) / 0.05, below q05 it is q05 minus the lower one at
-    (0.05 - u) / 0.05. Without tails (or for a side with none) the end segment's slope continues
-    instead. Clipped to [MIN_DELAY_S, MAX_DELAY_S].
+    The knots sit at levels (lo, 0.25, 0.5, 0.75, 1 - hi), where lo and hi are the tail masses:
+    the observed shares of calibration delays below q05 and above q95 (tails.lower_level and
+    upper_level), or the nominal 0.05 without tails. Linear between the knots. Above 1 - hi the
+    delay is q95 plus the empirical upper exceedance at tail position (u - (1 - hi)) / hi, below
+    lo it is q05 minus the lower one at (lo - u) / lo. Without tails (or for a side with none)
+    the end segment's slope continues instead. Clipped to [MIN_DELAY_S, MAX_DELAY_S].
     """
     u = np.asarray(u, dtype=np.float64)
     q = np.asarray(q, dtype=np.float64)
-    out = np.interp(u, LEVELS, q)
-    low, high = u < LEVELS[0], u > LEVELS[-1]
+    lo = tails.lower_level if tails is not None else TAIL_LEVEL
+    hi = tails.upper_level if tails is not None else TAIL_LEVEL
+    levels = np.array([lo, LEVELS[1], LEVELS[2], LEVELS[3], 1.0 - hi])
+    out = np.interp(u, levels, q)
+    low, high = u < levels[0], u > levels[-1]
     if tails is not None and tails.lower is not None:
-        out = np.where(low, q[0] - tails.lower_at((LEVELS[0] - u) / TAIL_LEVEL), out)
+        out = np.where(low, q[0] - tails.lower_at((lo - u) / lo), out)
     else:
-        lo_slope = (q[1] - q[0]) / (LEVELS[1] - LEVELS[0])
-        out = np.where(low, q[0] + (u - LEVELS[0]) * lo_slope, out)
+        lo_slope = (q[1] - q[0]) / (levels[1] - levels[0])
+        out = np.where(low, q[0] + (u - levels[0]) * lo_slope, out)
     if tails is not None and tails.upper is not None:
-        out = np.where(high, q[-1] + tails.upper_at((u - LEVELS[-1]) / TAIL_LEVEL), out)
+        out = np.where(high, q[-1] + tails.upper_at((u - levels[-1]) / hi), out)
     else:
-        hi_slope = (q[-1] - q[-2]) / (LEVELS[-1] - LEVELS[-2])
-        out = np.where(high, q[-1] + (u - LEVELS[-1]) * hi_slope, out)
+        hi_slope = (q[-1] - q[-2]) / (levels[-1] - levels[-2])
+        out = np.where(high, q[-1] + (u - levels[-1]) * hi_slope, out)
     return np.clip(out, MIN_DELAY_S, MAX_DELAY_S)
 
 
@@ -266,9 +272,15 @@ class Leg:
 
 
 def legs_from_path(graph: Graph, path: PlanPath) -> list[Leg]:
-    """Return the Monte Carlo legs of a planner path (consecutive steps of one trip merged)."""
+    """Return the Monte Carlo legs of a planner path (consecutive steps of one trip merged).
+
+    A ride that starts and ends at the same stop (only a trip's dwell edge, from its arrival to
+    its departure there) moves nowhere and is the same as waiting at the stop, so it is left out.
+    """
     legs = []
     for kind, trip, a, ta, b, tb in to_legs(path.steps):
+        if kind == "ride" and a == b:
+            continue
         if kind == "ride":
             legs.append(
                 Leg("ride", graph.stop_ids[a], graph.stop_ids[b], graph.trip_ids[trip], int(ta))
@@ -293,7 +305,7 @@ def event_delays(
     return quantile_delay(u, trip.quantiles[pos], tails)
 
 
-def _positions(trip: TripTimes, from_stop: str, to_stop: str, near_s: int | None):
+def leg_positions(trip: TripTimes, from_stop: str, to_stop: str, near_s: int | None):
     """Return (board position, alight position) of a leg in a trip, or None if it does not
     serve from_stop and then to_stop. A trip visiting from_stop twice uses the visit whose
     departure is closest to near_s."""
@@ -313,7 +325,7 @@ def candidates(tt: Timetable, leg: Leg) -> list[tuple[str, int, int]]:
     """Return (trip_id, board pos, alight pos) for the planned trip, then up to MAX_FALLBACK
     later trips of the same route from the same stop that also stop at the alighting stop."""
     planned = tt.trips[leg.trip_id]
-    pos = _positions(planned, leg.from_stop, leg.to_stop, leg.planned_departure_s)
+    pos = leg_positions(planned, leg.from_stop, leg.to_stop, leg.planned_departure_s)
     if pos is None:
         raise ValueError(f"trip {leg.trip_id} does not go from {leg.from_stop} to {leg.to_stop}")
     out = [(leg.trip_id, *pos)]
@@ -323,7 +335,7 @@ def candidates(tt: Timetable, leg: Leg) -> list[tuple[str, int, int]]:
             break
         if dep <= planned_dep or trip_id == leg.trip_id:
             continue
-        later = _positions(tt.trips[trip_id], leg.from_stop, leg.to_stop, dep)
+        later = leg_positions(tt.trips[trip_id], leg.from_stop, leg.to_stop, dep)
         if later is not None and later[0] == a:
             out.append((trip_id, *later))
     return out
