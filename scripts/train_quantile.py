@@ -176,6 +176,12 @@ def format_results(days, n_fit, n_score, model, desc, intervals, pinball, maes) 
     iterations = ", ".join(
         f"{column} {model.models.models[alpha].best_iteration}"
         + ("*" if model.models.models[alpha].hit_cap else "")
+        + (
+            f" (learning rate {lr:g}, retried after hitting the cap)"
+            if (lr := model.models.models[alpha].params.get("learning_rate"))
+            != lgbm.PARAMS["learning_rate"]
+            else ""
+        )
         for alpha, column in zip(QUANTILES, QUANTILE_COLUMNS, strict=True)
     )
     capped = any(m.hit_cap for m in model.models.models.values())

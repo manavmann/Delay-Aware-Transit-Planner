@@ -15,9 +15,11 @@ p_on_time with --scenarios scenarios, then earliest median arrival). Each itiner
 on the observed arrival labels (observed arrival also used as departure; scheduled departure at a
 trip's first stop; SkyTrain on schedule; minimum transfer time applied; a missed connection
 takes the next trip of the route that actually ran). Requests with a missing label are counted as
-unreplayable for that planner. A trip's last stop is never labelled in the current labels;
---impute-last-stop estimates it from the trip's last observed stop plus the scheduled running
-time instead (counted in the summary).
+unreplayable for that planner. A trip's last stop is never labelled (the trip_updates feed never
+lists it, and GPS-proximity arrivals failed their validation gate on coverage: see
+scripts/validate_proximity.py), so by default (--impute-last-stop) the arrival there is estimated
+from the trip's last observed stop plus the scheduled running time (counted in the summary);
+--no-impute-last-stop applies the strict rule (unreplayable) instead.
 
 Writes <prefix>_rows.csv, _comparison.csv, _calibration.csv, _calibration.png, _summary.md and
 _summary.json to <data root>/outputs/eval/practice/ (prefix eval_practice), or with --final to
@@ -73,9 +75,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--out-prefix", default=None, help="output file prefix")
     parser.add_argument(
         "--impute-last-stop",
-        action="store_true",
+        action=argparse.BooleanOptionalAction,
+        default=True,
         help="estimate the (never labelled) arrival at a trip's last stop from its last observed "
-        "stop plus the scheduled running time, instead of counting it unreplayable",
+        "stop plus the scheduled running time (default); --no-impute-last-stop counts it "
+        "unreplayable",
     )
     args = parser.parse_args(argv)
     check_split_arguments(parser, args)

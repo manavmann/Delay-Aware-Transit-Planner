@@ -87,6 +87,22 @@ class QuantileModels:
         return cls(models)
 
 
+CAP_RETRY_LEARNING_RATE = 0.1
+
+
+def fit_quantile(train: pd.DataFrame, alpha: float) -> lgbm.PointModel:
+    """Fit the alpha quantile model; if its best iteration hits the round cap (early stopping
+    never triggered), refit it with learning rate CAP_RETRY_LEARNING_RATE. The model's params
+    record the learning rate used."""
+    model = lgbm.fit(train, quantile_params(alpha))
+    if model.hit_cap:
+        model = lgbm.fit(
+            train, {**quantile_params(alpha), "learning_rate": CAP_RETRY_LEARNING_RATE}
+        )
+    return model
+
+
 def fit_quantiles(train: pd.DataFrame) -> QuantileModels:
-    """Fit the five quantile models on training rows (early stopping on a slice of them)."""
-    return QuantileModels({a: lgbm.fit(train, quantile_params(a)) for a in QUANTILES})
+    """Fit the five quantile models on training rows (early stopping on a slice of them),
+    retrying a capped one with a higher learning rate (fit_quantile)."""
+    return QuantileModels({a: fit_quantile(train, a) for a in QUANTILES})
