@@ -141,8 +141,10 @@ The models are built by `scripts/train_quantile.py`, which writes
 `<data root>/models/quantile_<split>_<scored part>.json` and one booster file per quantile
 (`..._q05.txt` to `..._q95.txt`) next to it. The JSON also holds `tail_exceedances`: how far real
 delays in the calibration window went past each row's calibrated q95 and below its q05, as an
-inverse CDF on 1,001 points (`transit.models.tails`); the Monte Carlo draws beyond q05 and q95
-from it. It is null in models trained before it was added.
+inverse CDF on 1,001 points (`transit.models.tails`), and `p_upper` / `p_lower`, the observed
+shares of calibration delays above q95 and below q05. The Monte Carlo puts those shares (not the
+nominal 5%) in each tail and draws beyond q05 and q95 from the exceedances. It is null in models
+trained before it was added.
 
 ## planner output
 

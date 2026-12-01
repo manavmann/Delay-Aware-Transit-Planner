@@ -50,6 +50,7 @@ class ReliablePlan:
     method: str
     seconds: float
     dropped: int = 0  # itineraries removed by drop_clutter
+    paths: list = field(default_factory=list)  # planner paths, same order as itineraries
 
     @property
     def best_p_on_time(self) -> float:
@@ -169,19 +170,21 @@ def plan_reliable(
     keep = drop_clutter(
         transfers, [rels[i].arrival_p50 for i in order], max_extra_transfers, max_later_s
     )
-    itineraries, ordered = [], []
+    itineraries, ordered, kept_paths = [], [], []
     for i in (order[j] for j in keep):
         steps = found.paths[i].steps
         scheduled = scheduled_times(to_legs(steps)) if scheduled_times else None
         it = itinerary(graph, origin_code, destination_code, depart_s, steps, tz, scheduled)
         itineraries.append(add_reliability(it, rels[i], graph, deadline_s, tz))
         ordered.append(rels[i])
+        kept_paths.append(found.paths[i])
     return ReliablePlan(
         itineraries,
         ordered,
         found.method,
         time.perf_counter() - started,
         dropped=len(order) - len(keep),
+        paths=kept_paths,
     )
 
 

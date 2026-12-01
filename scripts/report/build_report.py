@@ -20,7 +20,9 @@ Steps, in order (each script's console output is saved next to its results):
      PNG and report_summary.md / .json
 
 --skip-labels reuses the labels already in DIR/labels (and their cleaning table). The other files
-directly in the report folder are deleted first, so it only holds this run's results. No network
+directly in the report folder are deleted first, so it only holds this run's results. The
+evaluation outputs in DIR/outputs/eval/ (scripts/evaluate.py) are never touched: clear_report
+refuses any folder that is, or holds, that folder. No network
 requests are made, and held_out_test is never read: no step is ever run with --final.
 """
 
@@ -47,6 +49,7 @@ from transit.logger.poll import find_repo_root  # noqa: E402
 from transit.planner.graph import next_weekday  # noqa: E402
 
 REPORT = Path("outputs") / "report"
+EVAL = Path("outputs") / "eval"  # scripts/evaluate.py results; never cleared
 VALIDATION_DAYS = "2026-11-18,2026-11-20,2026-11-22"  # Wed, Fri, Sun of the milestone1 train window
 # (name, title, from stop_code, to stop_code, depart after, deadline)
 MC_QUERIES = (
@@ -219,9 +222,14 @@ def itineraries_json(text: str) -> list:
 LABEL_FILES = frozenset({"label_cleaning.csv", "label_cleaning.md", "labels_full_report.txt"})
 
 
-def clear_report(out_dir: Path, keep: frozenset = frozenset()) -> int:
+def clear_report(out_dir: Path, keep: frozenset = frozenset(), protect: Path | None = None) -> int:
     """Delete the files directly inside the report folder, except those named in keep; return
-    how many were deleted."""
+    how many were deleted. Raises ValueError if out_dir is protect, or lies inside or around it
+    (the evaluation folder is never cleared)."""
+    if protect is not None:
+        out, guard = Path(out_dir).resolve(), Path(protect).resolve()
+        if out == guard or guard in out.parents or out in guard.parents:
+            raise ValueError(f"refusing to clear {out_dir}: it overlaps {protect}")
     removed = 0
     if out_dir.is_dir():
         for path in out_dir.iterdir():
@@ -245,7 +253,8 @@ def main(argv: list[str] | None = None, root: Path | None = None, runner=subproc
         print(f"ERROR --skip-labels needs {out / 'label_cleaning.csv'}", file=sys.stderr)
         return 1
     keep = LABEL_FILES if args.skip_labels else frozenset()
-    print(f"report folder {out}: removed {clear_report(out, keep)} old files")
+    removed = clear_report(out, keep, protect=data_root / EVAL)
+    print(f"report folder {out}: removed {removed} old files")
 
     if args.skip_labels:
         labels = None

@@ -26,6 +26,19 @@ within 10 min of its last listing or its last listed arrival time had already pa
 feed keeps listing after it finished (common in the evening, often until the last poll before the
 blackout) therefore keeps its labels, while a stop still upcoming when polling stopped stays
 unresolved.
+
+When the whole trip disappears from the feed (the stop was listed in the trip's last listing),
+its remaining (still upcoming) stops are resolved with their last listed prediction only if
+polling went on (the next poll came within 10 min, so not the blackout or a polling gap) and that
+prediction was at most VANISH_MAX_AHEAD_S (10 min) after the poll that last listed it: the bus was
+about to get there. A trip that vanishes mid-route with predictions further ahead leaves them
+unresolved. A stop whose prediction was already in the past at that listing is not remaining and
+stays resolved as above. (A CANCELED trip's stops are removed by canceled_or_skipped either way.)
+
+The trip_updates feed never lists a trip's last scheduled stop (checked on the raw feed for
+2026-11-24: no trip lists its final stop_id), so its label can only come from vehicle positions:
+a trip whose vehicle is seen STOPPED_AT its last scheduled stop_sequence gets that stop as an
+extra event, labelled by the vehicle-position fallback (report.last_stop_vp counts them).
   delay_outlier         delay below -600 s or above +3600 s
 
 Poll times come from the trip_updates part files only: the logger writes no part for a feed whose
@@ -68,6 +81,8 @@ ACTIVE_AFTER_S = 1800
 # Vehicle positions for a trip_id are only used this close to the trip's trip_updates window,
 # so the same trip_id on another service date is never mixed in.
 VP_WINDOW_S = 3600
+# A vanished trip's remaining stops are resolved only if predicted this close after the last poll.
+VANISH_MAX_AHEAD_S = 600
 DROPPED_STATUSES = frozenset({"CANCELED", "SKIPPED"})
 RULES = (
     "missing_stop_sequence",
@@ -93,6 +108,9 @@ class DayReport:
     final: int = 0
     # |trip-update label - vp_arrival_utc| in seconds, for kept trip_update rows that have both.
     vp_abs_diff_s: np.ndarray = field(default_factory=lambda: np.empty(0))
+    # Last scheduled stops added because a vehicle was seen STOPPED_AT them (never listed in
+    # trip_updates); included in reconstructed.
+    last_stop_vp: int = 0
 
 
 def cross_check_stats(diffs: np.ndarray) -> tuple[int, float | None, float | None]:
@@ -251,6 +269,41 @@ def _vehicle_arrivals(events: pd.DataFrame, vp: pd.DataFrame) -> tuple[np.ndarra
     return vp_arrival, stopped, stopped_poll
 
 
+def _last_stop_events(
+    events: pd.DataFrame, tu: pd.DataFrame, vp: pd.DataFrame, schedule: pd.DataFrame
+) -> pd.DataFrame:
+    """Return extra events for trips' last scheduled stops that trip_updates never listed but a
+    vehicle was seen STOPPED_AT. They carry no prediction (the vehicle-position fallback labels
+    them) and the trip's latest schedule_relationship (so a CANCELED trip stays removed)."""
+    if vp.empty or events.empty:
+        return events.iloc[0:0]
+    last_seq = schedule.groupby("trip_id")["stop_sequence"].max()
+    stopped = vp[vp["current_status"].to_numpy() == "STOPPED_AT"]
+    stopped = stopped[
+        stopped["current_stop_sequence"].to_numpy("float64")
+        == stopped["trip_id"].map(last_seq).to_numpy("float64")
+    ]
+    trips = set(stopped["trip_id"]) - set(
+        events.loc[
+            events["stop_sequence"].to_numpy("float64")
+            == events["trip_id"].map(last_seq).to_numpy("float64"),
+            "trip_id",
+        ]
+    )
+    if not trips:
+        return events.iloc[0:0]
+    latest = tu[tu["trip_id"].isin(trips)].sort_values("poll_time_utc").groupby("trip_id").tail(1)
+    extra = latest.assign(
+        stop_sequence=latest["trip_id"].map(last_seq).astype("int64"),
+        stop_id=None,
+        poll_time_utc=np.nan,
+        predicted_arrival_utc=np.nan,
+        delay_s=np.nan,
+        time_source=None,
+    )
+    return extra[events.columns].reset_index(drop=True)
+
+
 def _count_missing_sequence(tu: pd.DataFrame) -> int:
     """Count stop events listed only without a stop_sequence.
 
@@ -298,11 +351,25 @@ def reconstruct(
     tu = tu.sort_values(["trip_id", "stop_sequence", "poll_time_utc"], kind="stable")
     # The last listing of each stop as upcoming carries the label.
     events = tu.groupby(["trip_id", "stop_sequence"], sort=False).tail(1).reset_index(drop=True)
-    report.reconstructed = len(events) + report.removed["missing_stop_sequence"]
     if events.empty:
+        report.reconstructed = report.removed["missing_stop_sequence"]
         return ARRIVALS_SCHEMA.empty_table(), report
 
     windows = tu.groupby("trip_id")["poll_time_utc"].agg(first_ms="min", last_ms="max")
+    vp = _frame(vehicle_positions)
+    vp = vp[vp["trip_id"].isin(set(windows.index)) & vp["current_stop_sequence"].notna()]
+    vp = vp.merge(windows[["first_ms", "last_ms"]], left_on="trip_id", right_index=True)
+    window_ms = VP_WINDOW_S * 1000
+    vp = vp[
+        (vp["poll_time_utc"] >= vp["first_ms"] - window_ms)
+        & (vp["poll_time_utc"] <= vp["last_ms"] + window_ms)
+    ]
+    vp = vp.assign(obs_ms=vp["timestamp_utc"].fillna(vp["poll_time_utc"]))
+    extra = _last_stop_events(events, tu, vp, schedule)
+    report.last_stop_vp = len(extra)
+    events = pd.concat([events, extra], ignore_index=True) if len(extra) else events
+    report.reconstructed = len(events) + report.removed["missing_stop_sequence"]
+
     trip_schedule = schedule[schedule["trip_id"].isin(set(events["trip_id"]))]
     origin_seq = trip_schedule.groupby("trip_id")["stop_sequence"].min()
     span = trip_schedule.groupby("trip_id")["arrival_s"].agg(["min", "max"]).reindex(windows.index)
@@ -319,25 +386,23 @@ def reconstruct(
         how="left",
     )
 
-    vp = _frame(vehicle_positions)
-    vp = vp[vp["trip_id"].isin(set(windows.index)) & vp["current_stop_sequence"].notna()]
-    vp = vp.merge(windows[["first_ms", "last_ms"]], left_on="trip_id", right_index=True)
-    window_ms = VP_WINDOW_S * 1000
-    vp = vp[
-        (vp["poll_time_utc"] >= vp["first_ms"] - window_ms)
-        & (vp["poll_time_utc"] <= vp["last_ms"] + window_ms)
-    ]
-    vp = vp.assign(obs_ms=vp["timestamp_utc"].fillna(vp["poll_time_utc"]))
     vp_arrival, stopped, stopped_poll = _vehicle_arrivals(events, vp)
 
     last_poll = events["poll_time_utc"].to_numpy("float64")
     predicted = events["predicted_arrival_utc"].to_numpy("float64")
     later = np.searchsorted(poll_ms, last_poll, side="right")
     next_poll = poll_ms[np.minimum(later, len(poll_ms) - 1)]
+    prompt = next_poll - last_poll <= MAX_GAP_S * 1000
     # The drop-out was seen promptly, or the stop was already in the past at its last listing.
-    seen_gone = (later < len(poll_ms)) & (
-        (next_poll - last_poll <= MAX_GAP_S * 1000) | (predicted <= last_poll)
-    )
+    seen_gone = (later < len(poll_ms)) & (prompt | (predicted <= last_poll))
+    # The whole trip vanished at this stop's last listing. A stop already in the past then is
+    # resolved as before (that keeps trips listed after they finished, up to the blackout); one
+    # still upcoming only if polling went on and the bus was predicted there within
+    # VANISH_MAX_AHEAD_S of that poll.
+    vanished = last_poll == events["last_ms"].to_numpy("float64")
+    near = predicted - last_poll <= VANISH_MAX_AHEAD_S * 1000
+    passed = predicted <= last_poll
+    seen_gone = np.where(vanished, (later < len(poll_ms)) & (passed | (prompt & near)), seen_gone)
     resolved = seen_gone | ~np.isnan(vp_arrival)
     tu_label = resolved & ~np.isnan(predicted)
     vp_label = ~tu_label & ~np.isnan(stopped)
