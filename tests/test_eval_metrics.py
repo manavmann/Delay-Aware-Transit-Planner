@@ -151,4 +151,6 @@ def test_final_flag_only_with_split_final_and_options_are_checked():
         evaluate.parse_args(["--split", "final", "--workers", "0"])
     args = evaluate.parse_args(["--split", "final"])
     assert (args.n_requests, args.seed, args.scenarios, args.workers) == (500, 310, 500, 1)
-    assert not args.final and not args.impute_last_stop
+    assert not args.final and args.impute_last_stop  # default since the proximity gate failed
+    strict = evaluate.parse_args(["--split", "final", "--no-impute-last-stop"])
+    assert not strict.impute_last_stop

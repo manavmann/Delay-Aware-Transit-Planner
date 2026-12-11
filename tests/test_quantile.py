@@ -201,6 +201,35 @@ def test_save_and_load_round_trip(calibrated, tmp_path):
     assert loaded.adjustments == calibrated.adjustments
 
 
+def point_model(best_iteration: int, params: dict | None = None) -> lgbm.PointModel:
+    """A PointModel stub with only the fields the cap logic reads."""
+    return lgbm.PointModel(None, {}, best_iteration, "", 0, 0, params or {})
+
+
+def test_hit_cap_counts_early_stopping_that_never_triggered():
+    """With 50-round early stopping and a 3000-round cap, a best iteration after 2950 means
+    training ran to the cap (2999 is capped); 2950 or earlier means it stopped by itself."""
+    assert point_model(3000).hit_cap and point_model(2999).hit_cap and point_model(2951).hit_cap
+    assert not point_model(2950).hit_cap and not point_model(1171).hit_cap
+
+
+def test_a_capped_quantile_model_is_refit_with_learning_rate_0_1(monkeypatch):
+    """fit_quantile refits only a model that hit the cap, with learning rate 0.1."""
+    calls = []
+
+    def fake_fit(train, params):
+        calls.append(params["learning_rate"])
+        return point_model(2999 if len(calls) == 1 else 412, params)
+
+    monkeypatch.setattr(qm.lgbm, "fit", fake_fit)
+    model = qm.fit_quantile(pd.DataFrame(), 0.25)
+    assert calls == [0.05, 0.1] and model.best_iteration == 412
+    assert model.params["learning_rate"] == 0.1 and model.params["alpha"] == 0.25
+    calls.clear()
+    monkeypatch.setattr(qm.lgbm, "fit", lambda t, p: calls.append(p) or point_model(800, p))
+    assert qm.fit_quantile(pd.DataFrame(), 0.5).best_iteration == 800 and len(calls) == 1
+
+
 def test_tails_are_fitted_past_calibrated_q05_q95_and_saved_with_the_model(calibrated, tmp_path):
     """fit_tails keeps how far real delays went past each row's calibrated q95 and below its
     q05; the tails round-trip through save/load (and load_tails reads only the JSON)."""

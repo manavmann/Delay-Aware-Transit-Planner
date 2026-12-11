@@ -91,8 +91,13 @@ class PointModel:
 
     @property
     def hit_cap(self) -> bool:
-        """True when training ran to NUM_BOOST_ROUND without early stopping triggering."""
-        return self.best_iteration >= NUM_BOOST_ROUND
+        """True when training ran to NUM_BOOST_ROUND without early stopping triggering.
+
+        Early stopping ends training EARLY_STOPPING_ROUNDS after the best iteration, so it never
+        triggered whenever the best iteration is later than NUM_BOOST_ROUND minus that (e.g. a
+        best iteration of 2999 of 3000 is capped, not converged).
+        """
+        return self.best_iteration + EARLY_STOPPING_ROUNDS > NUM_BOOST_ROUND
 
     def predict(self, features: pd.DataFrame) -> np.ndarray:
         """Return predicted delay_s for each row of a features table."""
